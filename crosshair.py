@@ -11,14 +11,20 @@ Crosshair — оверлей-прицел для Windows (Python 3.10+, PyQt5).
 """
 import base64
 import copy
+import hashlib
 import json
 import math
 import os
+import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import traceback
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 # Дробное масштабирование (125 %, 150 % ...) без округления — центр не «плывёт».
@@ -45,7 +51,7 @@ CONFIG_PATH = Path.home() / "crosshair_config.json"
 LOG_PATH = Path.home() / "crosshair_error.log"
 SERVER_NAME = "wQsCrosshairOverlay"
 BRAND = "Crosshair"
-VERSION = "v2.4"
+VERSION = "v2.4"                  # единственное место с версией; сравнивается числами (v2.10 > v2.9)
 
 DEFAULTS = {
     "visible": True,
@@ -83,10 +89,11 @@ DEFAULTS = {
     "mb_sensitivity": 50,          # чувствительность к движению (порог изменения пикселя), %
     "mb_fade": 50,                 # плавность: как долго держится след после остановки, %
     "mb_fps": 60,                  # частота обработки: 30 | 60 | 90 | 120
+    "auto_update": True,           # проверять обновления при запуске
 }
 CROSS_KEYS = ("shape", "size", "thickness", "gap", "color", "opacity", "center_dot", "outline", "cells", "cell_px")
 GRID = 21                   # сторона сетки рисования своего прицела (нечётная — есть центральная клетка)
-BOOL_KEYS = ("visible", "center_dot", "outline", "autostart", "zoom_enabled", "zoom_smooth", "mb_enabled")
+BOOL_KEYS = ("visible", "center_dot", "outline", "autostart", "zoom_enabled", "zoom_smooth", "mb_enabled", "auto_update")
 MAX_PROFILES = 6
 PAGE_ANIMS = ("cascade", "fade", "slide", "zoom", "none")
 PAGE_ANIM_NAMES = ("Cascade", "Fade", "Slide", "Zoom", "None")
@@ -450,6 +457,466 @@ class Config(QObject):
             os.replace(tmp, CONFIG_PATH)
         except OSError:
             pass
+
+
+# ───────────────────────────── Автообновление (GitHub Releases) ─────────────────────────────
+# Как это работает: приложение читает latest.json последнего СТАБИЛЬНОГО релиза, сравнивает версии числами,
+# скачивает Crosshair.exe во временную папку, сверяет SHA-256 и размер, затем запускает КОПИЮ текущего exe
+# в режиме установщика (--apply-update). Копия ждёт завершения основной программы, делает резервную копию,
+# заменяет файл и запускает новую версию. Настройки лежат в ~/crosshair_config.json и не затрагиваются.
+UPDATE_REPO = ""                     # "владелец/репозиторий"; в GitHub Actions подставляется автоматически
+UPDATE_ASSET = "Crosshair.exe"
+UPDATE_MANIFEST = "latest.json"
+UPDATE_DIR = Path.home() / ".crosshair_update"          # скачанное, резервная копия, состояние (вне exe)
+UPDATE_STATE = UPDATE_DIR / "state.json"
+UPDATE_CHECK_TIMEOUT = 6.0           # с: дольше при запуске не ждём
+UPDATE_MAX_BYTES = 400 * 1024 * 1024
+UPDATE_MAX_FAILS = 2                 # после стольких неудач версия больше не предлагается автоматически
+IS_FROZEN = bool(getattr(sys, "frozen", False))
+_REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+_SHA_RE = re.compile(r"[0-9a-f]{64}")
+
+
+class UpdateError(Exception):
+    pass
+
+
+# ==== updater core begin ====
+def parse_version(text):
+    """'v2.10' -> (2, 10, 0, 0); некорректная строка -> None. Сравнение — числами, а не строками."""
+    m = re.fullmatch(r"[vV]?(\d+(?:\.\d+){0,3})", str(text).strip())
+    if not m:
+        return None
+    parts = [int(x) for x in m.group(1).split(".")]
+    return tuple(parts + [0] * (4 - len(parts)))
+
+
+def is_newer(candidate, current):
+    a, b = parse_version(candidate), parse_version(current)
+    return a is not None and b is not None and a > b
+
+
+def fmt_size(n):
+    return f"{n / 1048576:.1f} MB"
+
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _rm(path):
+    try:
+        Path(path).unlink()
+    except OSError:
+        pass
+
+
+def _state_load():
+    try:
+        data = json.loads(UPDATE_STATE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _state_save(data):
+    try:
+        UPDATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = UPDATE_STATE.with_name(UPDATE_STATE.name + ".tmp")
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        os.replace(tmp, UPDATE_STATE)
+    except OSError:
+        pass
+
+
+def update_failures(version):
+    fails = _state_load().get("failed", {})
+    n = fails.get(str(version), 0) if isinstance(fails, dict) else 0
+    return n if isinstance(n, int) else 0
+
+
+def update_mark_failure(version):
+    data = _state_load()
+    fails = data.get("failed") if isinstance(data.get("failed"), dict) else {}
+    fails[str(version)] = update_failures(version) + 1
+    data["failed"] = fails
+    _state_save(data)
+
+
+def update_clear_failure(version):
+    data = _state_load()
+    if isinstance(data.get("failed"), dict) and str(version) in data["failed"]:
+        del data["failed"][str(version)]
+        _state_save(data)
+
+
+def _open(url, timeout):
+    """Только HTTPS (в том числе после перенаправлений GitHub на хранилище файлов)."""
+    if not url.lower().startswith("https://"):
+        raise UpdateError("Only HTTPS is allowed")
+    req = urllib.request.Request(url, headers={"User-Agent": f"Crosshair-Updater/{VERSION}", "Accept": "*/*"})
+    resp = urllib.request.urlopen(req, timeout=timeout)
+    if not resp.geturl().lower().startswith("https://"):
+        resp.close()
+        raise UpdateError("Insecure redirect blocked")
+    return resp
+
+
+def fetch_latest():
+    """Информация о новой стабильной версии (dict) или None, если обновлений нет. UpdateError — при сбое."""
+    if not _REPO_RE.fullmatch(UPDATE_REPO):
+        raise UpdateError("Update source is not configured in this build")
+    url = f"https://github.com/{UPDATE_REPO}/releases/latest/download/{UPDATE_MANIFEST}"
+    try:
+        with _open(url, UPDATE_CHECK_TIMEOUT) as r:
+            raw = r.read(65537)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:                                  # стабильных релизов ещё нет
+            return None
+        raise UpdateError(f"GitHub answered with error {e.code}")
+    except (urllib.error.URLError, OSError, ValueError):
+        raise UpdateError("Could not reach GitHub")
+    if len(raw) > 65536:
+        raise UpdateError("Update manifest is invalid")
+    try:
+        m = json.loads(raw.decode("utf-8-sig"))
+    except ValueError:
+        raise UpdateError("Update manifest is invalid")
+    if not isinstance(m, dict):
+        raise UpdateError("Update manifest is invalid")
+    tag, sha, size = str(m.get("version", "")).strip(), str(m.get("sha256", "")).strip().lower(), m.get("size")
+    if (parse_version(tag) is None or not re.fullmatch(r"[vV]?[0-9.]+", tag) or not _SHA_RE.fullmatch(sha)
+            or not isinstance(size, int) or isinstance(size, bool) or not 1 <= size <= UPDATE_MAX_BYTES
+            or m.get("asset", UPDATE_ASSET) != UPDATE_ASSET):
+        raise UpdateError("Update manifest is invalid")
+    if not is_newer(tag, VERSION):
+        return None
+    return {"version": tag, "sha256": sha, "size": size,
+            "url": f"https://github.com/{UPDATE_REPO}/releases/download/{tag}/{UPDATE_ASSET}"}
+
+
+def download_update(info, progress, status, cancelled):
+    """Скачивает во временную папку, проверяет размер, SHA-256 (с диска) и заголовок PE. Возвращает путь к файлу."""
+    UPDATE_DIR.mkdir(parents=True, exist_ok=True)
+    part = UPDATE_DIR / f"Crosshair-{info['version']}.exe.part"
+    final = UPDATE_DIR / f"Crosshair-{info['version']}.exe"
+    _rm(part)
+    _rm(final)
+    done, h = 0, hashlib.sha256()
+    try:
+        with _open(info["url"], 20) as r, open(part, "wb") as out:
+            total = int(r.headers.get("Content-Length") or 0) or info["size"]
+            if total != info["size"]:
+                raise UpdateError("Downloaded file size does not match the manifest")
+            progress(0, total)
+            while True:
+                if cancelled():
+                    raise UpdateError("Download cancelled")
+                chunk = r.read(1 << 16)
+                if not chunk:
+                    break
+                out.write(chunk)
+                h.update(chunk)
+                done += len(chunk)
+                if done > total:
+                    raise UpdateError("Downloaded file is larger than expected")
+                progress(done, total)
+            out.flush()
+            os.fsync(out.fileno())
+        if done != total:
+            raise UpdateError("Download was interrupted — file is incomplete")
+        status("Verifying files…")
+        if h.hexdigest() != info["sha256"] or file_sha256(part) != info["sha256"]:
+            raise UpdateError("Checksum mismatch — the downloaded file is damaged")
+        with open(part, "rb") as f:
+            if f.read(2) != b"MZ":
+                raise UpdateError("Downloaded file is not a Windows program")
+        os.replace(part, final)
+        return final
+    except UpdateError:
+        _rm(part)
+        raise
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        _rm(part)
+        raise UpdateError(f"Download failed: {e}")
+    except BaseException:
+        _rm(part)
+        raise
+
+
+def _replace_retry(src, dst, retries, delay):
+    """os.replace с повторами: пока старый exe ещё закрывается, Windows отвечает PermissionError."""
+    last = None
+    for _ in range(retries):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as e:
+            last = e
+            time.sleep(delay)
+    raise UpdateError(f"Could not replace the program file: {last}")
+
+
+def install_file(new_file, target, sha, backup_dir, retries=120, delay=0.5):
+    """Заменяет target файлом new_file. Старая версия не удаляется, пока новая не готова; при любой ошибке
+    target восстанавливается из резервной копии."""
+    new_file, target, backup_dir = Path(new_file), Path(target), Path(backup_dir)
+    if file_sha256(new_file) != sha:
+        raise UpdateError("Checksum mismatch before installing")
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    backup = backup_dir / "Crosshair.previous.exe"
+    shutil.copy2(target, backup)                           # резервная копия предыдущей версии
+    staged = target.with_name(target.name + ".new")
+    try:
+        shutil.copyfile(new_file, staged)
+        if file_sha256(staged) != sha:
+            raise UpdateError("Copied file failed verification")
+        _replace_retry(staged, target, retries, delay)
+        if file_sha256(target) != sha:
+            raise UpdateError("Installed file failed verification")
+    except BaseException:
+        _rm(staged)
+        try:                                               # возврат к предыдущей версии
+            if not target.exists() or file_sha256(target) != file_sha256(backup):
+                shutil.copyfile(backup, staged)
+                _replace_retry(staged, target, retries, delay)
+        finally:
+            _rm(staged)
+        raise
+# ==== updater core end ====
+
+
+def update_source_ok():
+    return bool(_REPO_RE.fullmatch(UPDATE_REPO))
+
+
+def update_blocker():
+    """None — установить обновление можно; иначе причина."""
+    if not update_source_ok():
+        return "Update source is not configured in this build"
+    if not (IS_FROZEN and IS_WIN):
+        return "Updates can be installed in the built Crosshair.exe only"
+    if not os.access(Path(sys.executable).parent, os.W_OK):
+        return "The program folder is read-only — move Crosshair.exe to a writable folder"
+    return None
+
+
+def _clean_env():
+    """Окружение без служебных переменных PyInstaller, чтобы новый onefile-процесс распаковался сам."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("_PYI") and k != "_MEIPASS2"}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
+
+
+_DETACHED = 0x00000008 | 0x00000200                        # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+
+
+def _spawn(cmd, cwd):
+    subprocess.Popen(cmd, cwd=str(cwd), env=_clean_env(), creationflags=_DETACHED if IS_WIN else 0,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+
+
+def acquire_update_lock():
+    """Защита от двух одновременных обновлений (именованный мьютекс Windows). None — уже идёт другое."""
+    if not IS_WIN:
+        return object()
+    import ctypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.restype = ctypes.c_void_p
+    handle = k32.CreateMutexW(None, False, "Local\\CrosshairUpdateInstall")
+    if not handle:
+        return object()
+    if ctypes.get_last_error() == 183:                     # ERROR_ALREADY_EXISTS
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle(handle)
+        return None
+    return handle
+
+
+def release_update_lock(handle):
+    if IS_WIN and isinstance(handle, int):
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle(handle)
+
+
+def _wait_pid(pid, timeout=60.0):
+    if not IS_WIN:
+        return
+    import ctypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.restype = ctypes.c_void_p
+    k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    handle = k32.OpenProcess(0x00100000, False, pid)       # SYNCHRONIZE
+    if handle:
+        k32.WaitForSingleObject(handle, int(timeout * 1000))
+        k32.CloseHandle(handle)
+
+
+def launch_installer(new_file, sha, version, extra_args):
+    """Запускает копию ТЕКУЩЕГО exe в режиме установщика. Скачанный файл здесь не запускается."""
+    UPDATE_DIR.mkdir(parents=True, exist_ok=True)
+    helper = UPDATE_DIR / f"Crosshair-updater-{os.getpid()}.exe"
+    try:
+        shutil.copyfile(sys.executable, helper)
+        _spawn([str(helper), "--apply-update", str(new_file), sys.executable, str(os.getpid()), sha, version,
+                *extra_args], UPDATE_DIR)
+    except OSError as e:
+        raise UpdateError(f"Could not start the installer: {e}")
+
+
+def apply_update_main(argv):
+    """Режим установщика (запускается до Qt): ждёт закрытия программы, заменяет exe, запускает новую версию."""
+    rest = argv[argv.index("--apply-update") + 1:]
+    if len(rest) < 5:
+        return 2
+    new_file, target, pid, sha, version, extra = Path(rest[0]), Path(rest[1]), rest[2], rest[3].lower(), rest[4], rest[5:]
+    try:
+        inside = UPDATE_DIR.resolve() in new_file.resolve().parents
+    except OSError:
+        inside = False
+    if not (inside and pid.isdigit() and _SHA_RE.fullmatch(sha) and target.is_file() and target.suffix.lower() == ".exe"):
+        return 2
+    guard = acquire_update_lock()
+    if guard is None:                                      # другой установщик уже работает
+        return 0
+    err = ""
+    try:
+        _wait_pid(int(pid))
+        install_file(new_file, target, sha, UPDATE_DIR)
+        update_clear_failure(version)
+    except BaseException as e:
+        err = str(e) or type(e).__name__
+        update_mark_failure(version)
+        try:
+            with open(LOG_PATH, "a", encoding="utf-8") as f:
+                f.write(time.strftime("%Y-%m-%d %H:%M:%S") + f"\nUpdate to {version} failed: {err}\n\n")
+        except OSError:
+            pass
+    finally:
+        _rm(new_file)
+        release_update_lock(guard)
+    try:
+        _spawn([str(target), *extra], target.parent)       # при любом исходе пользователь получает рабочую программу
+    except OSError:
+        pass
+    if err and IS_WIN:
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(
+                0, f"Crosshair could not install {version}:\n{err}\n\nThe previous version was restored.",
+                "Crosshair update", 0x10)
+        except Exception:
+            pass
+    return 1 if err else 0
+
+
+def cleanup_update_dir():
+    """Удаляет хвосты прошлых обновлений (копии установщика, недокачанное). Резервная копия остаётся."""
+    try:
+        for f in UPDATE_DIR.iterdir():
+            if f.name.startswith("Crosshair-updater") or f.suffix == ".part" or (f.suffix == ".exe" and f.name.startswith("Crosshair-v")):
+                _rm(f)
+    except OSError:
+        pass
+
+
+_WORKERS = []
+
+
+class UpdateWorker(QThread):
+    """Проверка (info=None) или скачивание (info=dict) в отдельном потоке. Результат — .result / .error."""
+    progress = pyqtSignal(int, int)
+    status = pyqtSignal(str)
+
+    def __init__(self, info=None):
+        super().__init__()
+        self.info, self.result, self.error = info, None, ""
+        _WORKERS[:] = [w for w in _WORKERS if w.isRunning()] + [self]
+
+    def run(self):
+        try:
+            if self.info is None:
+                self.result = fetch_latest()
+            else:
+                self.result = download_update(self.info, self.progress.emit, self.status.emit, self.isInterruptionRequested)
+        except UpdateError as e:
+            self.error = str(e)
+        except Exception as e:
+            self.error = f"{type(e).__name__}: {e}"
+
+
+def stop_update_workers():
+    for w in _WORKERS:
+        w.requestInterruption()
+    for w in _WORKERS:
+        w.wait(1500)
+
+
+def _pump(seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        QApplication.processEvents()
+        time.sleep(0.01)
+
+
+def ask_install(info):
+    box = QMessageBox(QMessageBox.Question, "Crosshair update",
+                      f"Crosshair {info['version']} is available (you have {VERSION}).\n\n"
+                      f"Download size: {fmt_size(info['size'])}. Crosshair will close, update itself and start again.\n"
+                      f"Your settings, profiles and hotkeys are kept.")
+    yes = box.addButton("Install now", QMessageBox.AcceptRole)
+    box.addButton("Later", QMessageBox.RejectRole)
+    box.setWindowIcon(make_tray_icon())
+    box.setStyleSheet(dialog_qss())
+    box.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+    box.exec_()
+    return box.clickedButton() is yes
+
+
+def perform_update(info, splash):
+    """Скачивание с реальным прогрессом, проверка и передача установщику. (True, '') — программе пора закрыться."""
+    block = update_blocker()
+    if block:
+        return False, block
+    guard = acquire_update_lock()
+    if guard is None:
+        return False, "Another update is already in progress"
+    try:
+        splash.begin_update(VERSION, info["version"], info["size"])
+        _pump(0.6)
+        w = UpdateWorker(info)
+        w.progress.connect(splash.set_progress)
+        w.status.connect(splash.set_status)
+        splash.set_status("Downloading update…")
+        w.start()
+        while not w.isFinished():
+            QApplication.processEvents()
+            w.wait(15)
+        QApplication.processEvents()
+        if w.error or w.result is None:
+            update_mark_failure(info["version"])
+            return False, w.error or "Download failed"
+        release_update_lock(guard)                         # установщик должен получить мьютекс сам
+        guard = None
+        splash.set_status("Installing update…")
+        _pump(0.3)
+        launch_installer(w.result, info["sha256"], info["version"], ["--hidden"] if "--hidden" in sys.argv else [])
+        splash.set_status("Restarting Crosshair…")
+        _pump(0.8)
+        return True, ""
+    except UpdateError as e:
+        update_mark_failure(info["version"])
+        return False, str(e)
+    finally:
+        if guard is not None:
+            release_update_lock(guard)
 
 
 # ───────────────────────────── Автозапуск ─────────────────────────────
@@ -1986,7 +2453,7 @@ class HexEdit(QLineEdit):
 # ───────────────────────────── Главное окно ─────────────────────────────
 EDIT_KEYS = ("color", "custom_accent", "custom_bg", "custom_text")
 TOGGLE_KEYS = {"tog:overlay": "visible", "tog:dot": "center_dot", "tog:outline": "outline",
-               "tog:zoom": "zoom_enabled", "tog:zsmooth": "zoom_smooth", "tog:mb": "mb_enabled"}
+               "tog:zoom": "zoom_enabled", "tog:zsmooth": "zoom_smooth", "tog:mb": "mb_enabled", "tog:upd": "auto_update"}
 NAV = (("Overview", icon_home), ("Crosshair", icon_target), ("Zoom", icon_zoom), ("Motion Blur", icon_blur),
        ("Profiles", icon_gamepad), ("Customize", icon_palette), ("More", icon_gear))
 NAV_Y = (54, 86, 118, 150, 182, 214, 246)
@@ -2022,6 +2489,7 @@ class SplashScreen(QWidget):
         self.k = cfg["anim_speed"] / 100.0
         self.steps, self.target, self.shown = [(0.0, "Запуск…")], 0.0, 0.0
         self.done_cb, self.closing, self.t_close = None, False, 0.0
+        self.upd = None                                      # режим обновления: реальные данные загрузки
         self.t0 = self.last = time.monotonic()
         self.setWindowOpacity(0.0)
         self.timer = QTimer(self)
@@ -2041,6 +2509,28 @@ class SplashScreen(QWidget):
         """Дозаполнить полосу, дождаться минимального времени показа, плавно скрыть и вызвать callback."""
         self.steps.append((1.0, "Готово"))
         self.target, self.done_cb = 1.0, callback
+
+    # ── режим обновления: проценты и размер — только реальные данные загрузки ──
+    def begin_update(self, cur, new, total):
+        self.upd = {"cur": cur, "new": new, "done": 0, "total": total, "status": "Update available."}
+        self.done_cb = None
+        self.target = self.shown = 0.0
+        self.update()
+
+    def set_status(self, text):
+        if self.upd is not None:
+            self.upd["status"] = text
+            self.update()
+
+    def set_progress(self, done, total):
+        if self.upd is not None and total:
+            self.upd.update(done=done, total=total)
+            self.target = self.shown = min(1.0, done / total)
+            self.update()
+
+    def end_update(self):
+        self.upd = None
+        self.closing, self.t_close = True, time.monotonic()
 
     def _tick(self):
         now = time.monotonic()
@@ -2122,7 +2612,7 @@ class SplashScreen(QWidget):
         ww = 215.0
         wh = ww * wm.height() / wm.width()
         p.drawPixmap(QRectF(cx - ww / 2, 162.0 - wh / 2, ww, wh), wm, QRectF(wm.rect()))
-        sub = f"OVERLAY {VERSION}"                           # подпись с линиями по бокам
+        sub = (f"{self.upd['cur']}  \u2192  {self.upd['new']}" if self.upd else f"OVERLAY {VERSION}")   # подпись с линиями по бокам
         sw = self._text_w(sub, 7.2, 57, 3.6)
         self._txt(p, cx - sw / 2, 185.0, sub, 7.2, soft, 57, 3.6)
         for x0, x1, c0, c1 in ((cx - sw / 2 - 68, cx - sw / 2 - 14, QColor(255, 255, 255, 0), QColor(255, 255, 255, 110)),
@@ -2138,6 +2628,11 @@ class SplashScreen(QWidget):
         for f, s in self.steps:
             if f <= self.shown + 0.01:
                 label = s
+        if self.upd:
+            label = self.upd["status"]
+            if self.upd["total"]:
+                size = f"{fmt_size(self.upd['done'])} / {fmt_size(self.upd['total'])}"
+                self._txt(p, cx - self._text_w(size, 6.6, 50) / 2, by + bh + 11.0, size, 6.6, soft, 50)
         tw = self._text_w(label, 8.6, 50)
         gx = cx - (12 + 7 + tw) / 2
         sy, r = 238.5, 5.2
@@ -2178,6 +2673,7 @@ class MainWindow(QWidget):
         self._base, self._fade_pm, self._picker, self._pick_apply = None, None, None, None
         self._open_anim, self._closing = None, False
         self.editing, self._pill_rects = None, {}
+        self.upd_info, self.upd_text, self.upd_busy, self.upd_worker = None, "Not checked yet", False, None
         self.zoom = None
         self.blur = None
         self.draw_sym, self._paint_val = True, True
@@ -2232,7 +2728,7 @@ class MainWindow(QWidget):
         c = self.cfg
         d = {"tog:overlay": c["visible"], "tog:dot": c["center_dot"], "tog:outline": c["outline"],
              "tog:auto": c["autostart"], "tog:zoom": c["zoom_enabled"], "tog:zsmooth": c["zoom_smooth"],
-             "tog:mb": c["mb_enabled"], "tog:sym": self.draw_sym}
+             "tog:mb": c["mb_enabled"], "tog:sym": self.draw_sym, "tog:upd": c["auto_update"]}
         for r in MB_RATES:
             d[f"mr:{r}"] = c["mb_fps"] == r
         for shape in SHAPES:
@@ -3033,10 +3529,15 @@ class MainWindow(QWidget):
         self.txt(p, 78, 156, 274, 24, f"Settings file:\n{CONFIG_PATH}", 5.9, T["muted"], 50, int(Qt.AlignLeft) | int(Qt.AlignTop))
         self.txt(p, 78, 188, 274, 24, f"Error log (debug.bat shows errors live):\n{LOG_PATH}", 5.9, T["muted"], 50, int(Qt.AlignLeft) | int(Qt.AlignTop))
         self.sect(p, 2.5)
-        self.card(p, RIGHT, "Startup")
+        self.card(p, RIGHT, "Startup & updates")
         self.label(p, 376, 112, "Launch with Windows", 6.5)
         self.toggle(p, "tog:auto", 472, 105.5)
         self.txt(p, 376, 120, 122, 20, "Starts minimized in the tray", 5.8, T["muted"], 50)
+        self.label(p, 376, 156, "Auto-update", 6.5)
+        self.toggle(p, "tog:upd", 472, 149.5)
+        self.button(p, "act:update", QRectF(376, 171, 124, 15), "Checking…" if self.upd_busy else "Check for updates", 0.0, 6.2)
+        self.txt(p, 376, 189, 124, 38, self.upd_text, 5.6, T["muted"], 50,
+                 int(Qt.AlignLeft) | int(Qt.AlignTop) | int(Qt.TextWordWrap))
         self.sect(p, 3.8)
         self.card(p, BOTTOM)
         self.label(p, 78, 259, "Menu hotkey")
@@ -3229,6 +3730,8 @@ class MainWindow(QWidget):
             new = not c["autostart"]
             if set_autostart(new):
                 c.set("autostart", new)
+        elif hid == "act:update":
+            self.check_updates()
         elif hid in ("hotkey", "hotkey_next", "zoom_hotkey", "menu_hotkey"):
             self._begin_capture(hid)
         elif kind == "pa":
@@ -3289,6 +3792,56 @@ class MainWindow(QWidget):
         self.end_edit()
         self.scroll_t = max(0.0, min(MAX_SCROLL, self.scroll_t - e.angleDelta().y() / 120.0 * 36))
         self.go("scroll", self.scroll_t)
+
+    # ── обновления ──
+    def _set_upd_text(self, text):
+        self.upd_text = text
+        self._zoom_pm = None
+        self.update()
+
+    def check_updates(self):
+        if self.upd_busy:
+            return
+        if not update_source_ok():
+            self._set_upd_text("Update source is not configured in this build")
+            return
+        self.upd_busy = True
+        self._set_upd_text("Checking for updates…")
+        w = self.upd_worker = UpdateWorker()
+        w.finished.connect(self._check_done)
+        w.start()
+
+    def _check_done(self):
+        w = self.upd_worker
+        self.upd_busy = False
+        if w.error:
+            self._set_upd_text(w.error)
+        elif w.result is None:
+            self.upd_info = None
+            self._set_upd_text(f"Crosshair is up to date ({VERSION})")
+        else:
+            self.upd_info = w.result
+            self._set_upd_text(f"Update {w.result['version']} is available")
+            self.offer_update(w.result)
+
+    def offer_update(self, info):
+        block = update_blocker()
+        if block:
+            self._set_upd_text(block)
+            return
+        if not ask_install(info):
+            return
+        splash = SplashScreen(self.cfg)
+        splash.show()
+        ok, err = perform_update(info, splash)
+        if ok:
+            if _LOCK is not None:
+                _LOCK.unlock()
+            QApplication.quit()                              # установщик ждёт завершения этого процесса
+            return
+        splash.end_update()
+        self._set_upd_text(f"Update failed: {err}")
+        QMessageBox.warning(self, "Crosshair update", f"The update could not be installed:\n{err}\n\nThe installed version keeps working.")
 
     def mouseReleaseEvent(self, e):
         self.drag = None
@@ -3398,10 +3951,11 @@ def notify_running_instance():
 
 
 _FAULT_LOG = None
+_LOCK = None
 
 
 def main():
-    global _FAULT_LOG
+    global _FAULT_LOG, _LOCK
     install_crash_handler()
     try:                                                     # вылеты на уровне Qt/драйвера тоже попадут в журнал
         import faulthandler
@@ -3429,6 +3983,7 @@ def main():
                                     "The program is already running — look for its icon in the tray (near the clock).\n"
                                     "If you updated it, quit the old copy from the tray menu and start again.")
         sys.exit(0)
+    _LOCK = lock
 
     if not QSystemTrayIcon.isSystemTrayAvailable():
         QMessageBox.critical(None, "Crosshair", "System tray is not available.")
@@ -3440,6 +3995,11 @@ def main():
     if "--hidden" not in sys.argv:                           # при автозапуске в трей экран загрузки не нужен
         splash = SplashScreen(cfg)
         splash.show()
+    cleanup_update_dir()
+    check = None
+    if cfg["auto_update"] and update_source_ok():            # проверка идёт в отдельном потоке, интерфейс не ждёт
+        check = UpdateWorker()
+        check.start()
 
     def stage(frac, text, pump=True):
         if splash is not None:
@@ -3453,6 +4013,48 @@ def main():
     stage(0.60, "Загрузка Motion Blur…")
     blur = MotionBlur(cfg)
     blur.others = (overlay, zoom)
+    pending, upd_text = None, "Automatic checks are off" if not cfg["auto_update"] else "Not checked yet"
+    if check is not None:
+        stage(0.62, "Checking for updates…")
+        end = time.monotonic() + UPDATE_CHECK_TIMEOUT + 1.0
+        while not check.isFinished() and time.monotonic() < end:
+            QApplication.processEvents()
+            check.wait(15)
+        if not check.isFinished():
+            upd_text = "Update check timed out"
+        elif check.error:
+            upd_text = "Could not check for updates (offline?)"
+        elif check.result is None:
+            upd_text = f"Crosshair is up to date ({VERSION})"
+        else:
+            pending, upd_text = check.result, f"Update {check.result['version']} is available"
+            if update_failures(pending["version"]) >= UPDATE_MAX_FAILS:     # защита от бесконечных неудачных попыток
+                upd_text += " (earlier installs failed — use Check for updates)"
+                pending = None
+    if pending is not None and "--hidden" not in sys.argv:
+        if splash is not None:
+            splash.hide()
+        if ask_install(pending):
+            splash = splash or SplashScreen(cfg)
+            splash.show()
+            ok, err = perform_update(pending, splash)
+            if ok:
+                for fn in (zoom.shutdown, blur.shutdown):
+                    try:
+                        fn()
+                    except Exception:
+                        pass
+                lock.unlock()
+                sys.exit(0)
+            splash.set_status(f"Update failed: {err}")
+            splash.end_update()
+            splash = None
+            upd_text = f"Update failed: {err}"
+            QMessageBox.warning(None, "Crosshair update", f"The update could not be installed:\n{err}\n\nStarting the installed version.")
+        else:
+            upd_text = f"Update {pending['version']} is available — press Check for updates to install"
+        if splash is not None:
+            splash.show()
     stage(0.75, "Регистрация горячих клавиш…", False)
     hotkeys = HotkeyManager()
     hotkeys.bind("hotkey", lambda: cfg.set("visible", not cfg["visible"]))
@@ -3471,11 +4073,13 @@ def main():
     app.aboutToQuit.connect(cfg.save)
     app.aboutToQuit.connect(zoom.shutdown)
     app.aboutToQuit.connect(blur.shutdown)
+    app.aboutToQuit.connect(stop_update_workers)
 
     stage(0.88, "Создание интерфейса…", False)
     window = MainWindow(cfg, hotkeys)
     window.zoom = zoom
     window.blur = blur
+    window.upd_info, window.upd_text = pending, upd_text
     blur.sync()                                          # включённый ранее эффект стартует сам
     window.set_hotkey_error(not hotkey_ok)
     QLocalServer.removeServer(SERVER_NAME)
@@ -3522,6 +4126,10 @@ def main():
     act_quit.triggered.connect(app.quit)
     tray.activated.connect(on_tray)
     tray.show()
+    if pending is not None and "--hidden" in sys.argv:       # тихий запуск: только уведомление, без окон
+        tray.messageClicked.connect(window.open)
+        tray.showMessage("Crosshair update", f"Version {pending['version']} is available. Open Settings → More → Check for updates to install.",
+                         QSystemTrayIcon.Information, 10000)
 
     sync_overlay()
     if splash is not None:
@@ -3538,4 +4146,6 @@ _WORD_B64 = "iVBORw0KGgoAAAANSUhEUgAAAcwAAAApCAAAAACdTkbfAAAabklEQVR42q18eZxkRbH
 
 
 if __name__ == "__main__":
+    if "--apply-update" in sys.argv:                         # режим установщика: без Qt и без окон
+        sys.exit(apply_update_main(sys.argv))
     main()

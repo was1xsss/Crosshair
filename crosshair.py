@@ -41,7 +41,7 @@ try:
 except ImportError:                                      # старые сборки PyQt5
     import sip
 from PyQt5.QtWidgets import (QAction, QApplication, QColorDialog, QDialog, QInputDialog, QLineEdit, QMenu,
-                             QMessageBox, QSystemTrayIcon, QWidget)
+                             QMessageBox, QPushButton, QSystemTrayIcon, QWidget)
 
 IS_WIN = sys.platform == "win32"
 ZOOM_LEVELS = (2, 4, 8, 16)
@@ -51,7 +51,7 @@ CONFIG_PATH = Path.home() / "crosshair_config.json"
 LOG_PATH = Path.home() / "crosshair_error.log"
 SERVER_NAME = "wQsCrosshairOverlay"
 BRAND = "Crosshair"
-VERSION = "v2.6"                  # единственное место с версией; сравнивается числами (v2.10 > v2.9)
+VERSION = "v2.4"                  # единственное место с версией; сравнивается числами (v2.10 > v2.9)
 
 DEFAULTS = {
     "visible": True,
@@ -866,6 +866,59 @@ def _pump(seconds):
         time.sleep(0.01)
 
 
+class ConfirmDialog(QDialog):
+    """Диалог подтверждения в стиле окна приложения: без системного заголовка, тёмная карточка, тонкие кнопки."""
+
+    def __init__(self, parent, title, text, yes_text, no_text):
+        super().__init__(parent, Qt.Dialog | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setModal(True)
+        self._title, self._text = title, text
+        self.setFixedSize(300, 138)
+        border, hover = css(fade(T["text"], 0.75)), css(fade(T["text"], 0.12))
+        self.setStyleSheet(f"QPushButton {{ background: transparent; color: {css(T['text'])}; border: 1px solid {border}; "
+                           f"border-radius: 7px; font-weight: 600; font-size: 13px; }} "
+                           f"QPushButton:hover {{ background: {hover}; }} "
+                           f"QPushButton:default {{ border: 1px solid {css(T['accent'])}; }}")
+        self.yes, self.no = QPushButton(yes_text, self), QPushButton(no_text, self)
+        self.yes.setGeometry(20, 92, 126, 30)
+        self.no.setGeometry(154, 92, 126, 30)
+        for b in (self.yes, self.no):
+            b.setCursor(Qt.PointingHandCursor)
+            b.setAutoDefault(False)
+        self.no.setDefault(True)
+        self.yes.clicked.connect(self.accept)
+        self.no.clicked.connect(self.reject)
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setPen(QPen(fade(T["text"], 0.22), 1.0))
+        p.setBrush(T["bg_mid"])
+        p.drawRoundedRect(r, 10, 10)
+        p.setPen(T["text"])
+        p.setFont(ui_font(15, 75))
+        p.drawText(QRectF(20, 14, 260, 24), Qt.AlignVCenter | Qt.AlignLeft, self._title)
+        p.setPen(T["muted"])
+        p.setFont(ui_font(13, 50))
+        p.drawText(QRectF(20, 42, 260, 40), Qt.AlignTop | Qt.AlignLeft | Qt.TextWordWrap, self._text)
+
+    def mousePressEvent(self, e):
+        handle = self.windowHandle()
+        if e.button() == Qt.LeftButton and e.pos().y() < 40 and handle is not None and hasattr(handle, "startSystemMove"):
+            handle.startSystemMove()
+
+
+def confirm_dialog(parent, title, text, yes_text="Yes", no_text="No"):
+    dlg = ConfirmDialog(parent, title, text, yes_text, no_text)
+    dlg.setWindowIcon(make_tray_icon())
+    if parent is not None:
+        c = parent.frameGeometry().center()
+        dlg.move(c.x() - dlg.width() // 2, c.y() - dlg.height() // 2)
+    return dlg.exec_() == QDialog.Accepted
+
+
 def ask_install(info):
     box = QMessageBox(QMessageBox.Question, "Crosshair update",
                       f"Crosshair {info['version']} is available (you have {VERSION}).\n\n"
@@ -1195,6 +1248,49 @@ def build_path(c, cx, cy, dpr):
     result = QPainterPath()
     for piece in pieces:
         result = result.united(piece)
+    return result
+
+
+_SHAPE_CELLS_CACHE = {}
+
+
+def shape_cells(c):
+    """Клетки сетки «Draw your own» для текущего прицела и размер клетки (px).
+    Своя форма отдаётся как есть; готовые формы (Classic, Ring, Target…) растеризуются в сетку GRID × GRID."""
+    if c["shape"] == "custom":
+        return list(c["cells"]), c["cell_px"]
+    key = tuple(c[k] for k in ("shape", "size", "thickness", "gap", "center_dot"))
+    hit = _SHAPE_CELLS_CACHE.get(key)
+    if hit is not None:
+        return hit
+    path = build_path(c, 0.0, 0.0, 1e6)
+    b = path.boundingRect()
+    half = max(abs(b.left()), abs(b.right()), abs(b.top()), abs(b.bottom()), 0.5)
+    u = max(1.0, half / (GRID // 2 + 0.3))                         # px на клетку: прицел целиком помещается в сетку
+    shift = 0.0
+    if c["shape"] in ("cross", "thin"):                             # чётная толщина лежит на границе клеток
+        t = max(1.0, c["thickness"] / 2) if c["shape"] == "thin" else c["thickness"]
+        if round(t / u) % 2 == 0:
+            shift = 0.5 * u
+    S = 6
+    img = QImage(GRID * S, GRID * S, QImage.Format_ARGB32)
+    img.fill(0)
+    q = QPainter(img)
+    q.setRenderHint(QPainter.Antialiasing, True)
+    q.scale(S / u, S / u)
+    q.translate(GRID * u / 2 + shift, GRID * u / 2 + shift)
+    q.setPen(Qt.NoPen)
+    q.setBrush(QColor(255, 255, 255))
+    q.drawPath(path)
+    q.end()
+    cells = []
+    for gy in range(GRID):
+        for gx in range(GRID):
+            cov = sum(img.pixel(gx * S + i, gy * S + j) >> 24 for i in range(S) for j in range(S)) / (255.0 * S * S)
+            if cov >= 0.5:
+                cells.append(gy * GRID + gx)
+    result = (cells, max(1, min(8, int(round(u)))))
+    _SHAPE_CELLS_CACHE[key] = result
     return result
 
 
@@ -3091,7 +3187,7 @@ class MainWindow(QWidget):
         if pc["shape"] == "custom":                              # Size масштабирует рисунок, Center gap раздвигает четверти
             pc["size"], pc["gap"] = self.v("psize", pc["size"]), self.cfg["gap"] * 0.8
             p.save()
-            p.setClipRect(QRectF(cx - 61, cy - 29, 122, 58))
+            p.setClipRect(QRectF(cx - 61, cy - 29, 122, 58), Qt.IntersectClip)
             paint_crosshair(p, build_path(pc, cx, cy, 1e6), self.cfg, 0.7)
             p.restore()
             return
@@ -3264,7 +3360,7 @@ class MainWindow(QWidget):
         rr(p, QRectF(GX0 + mid * GCELL, GY0 + mid * GCELL, GCELL, GCELL), 0, None, fade(T["text"], 0.45), 0.6)
         p.setPen(Qt.NoPen)
         p.setBrush(T["accent"])
-        for i in c["cells"]:
+        for i in self.grid_cells():
             p.drawRect(QRectF(GX0 + (i % GRID) * GCELL, GY0 + (i // GRID) * GCELL, GCELL, GCELL))
         self.label(p, 206, 426, "Pixel size")
         self.slider(p, "cell_px", 206, 316, 442, c["cell_px"], *RANGES["cell_px"], lambda v: c.set("cell_px", v))
@@ -3279,10 +3375,15 @@ class MainWindow(QWidget):
         self.txt(p, 376, 484, 124, 52, "The drawing is saved with the crosshair — store it in Profiles. Color, opacity and outline still apply.",
                  5.9, T["muted"], 50, int(Qt.AlignLeft) | int(Qt.AlignTop) | int(Qt.TextWordWrap))
 
+    def grid_cells(self):
+        """Что сейчас показано в сетке: рисунок или растеризованный готовый прицел."""
+        return set(shape_cells(self.cfg)[0])
+
     def _to_custom(self, **kw):
-        """Переход на свой прицел: если рисовать начали с готовой формы, Size/Gap сбрасываются (16 / 0 = рисунок 1:1)."""
+        """Переход на свой прицел: если рисовать начали с готовой формы, она остаётся в сетке и правится дальше
+        (Size/Gap сбрасываются: 16 / 0 = рисунок 1:1)."""
         if self.cfg["shape"] != "custom":
-            kw.update(shape="custom", size=16, gap=0)
+            kw.update(shape="custom", size=16, gap=0, cell_px=shape_cells(self.cfg)[1])
         return kw
 
     def _grid_apply(self, pt, value):
@@ -3293,7 +3394,7 @@ class MainWindow(QWidget):
         if self.draw_sym:
             pts |= {(GRID - 1 - gx, gy), (gx, GRID - 1 - gy), (GRID - 1 - gx, GRID - 1 - gy)}
         idx = {y * GRID + x for x, y in pts}
-        cells = set(self.cfg["cells"])
+        cells = self.grid_cells()
         self.cfg.set_many(**self._to_custom(cells=sorted(cells | idx if value else cells - idx)))
 
     def toggle_row_at(self, p, x, cy, title, hid, x1):
@@ -3425,12 +3526,12 @@ class MainWindow(QWidget):
         self.sect(p, 1.5)
         self.card(p, LEFT, "Saved crosshairs", f"{len(profs)} of {MAX_PROFILES}")
         if not profs:
-            self.txt(p, 78, 100, 274, 100, "No profiles yet.\nPress “New profile” to save the current crosshair.",
+            self.txt(p, 78, 104, 274, 100, "No profiles yet.\nPress “New profile” to save the current crosshair.",
                      6.8, T["muted"], 50, Qt.AlignCenter)
         active = c.active_profile()
         for i, pr in enumerate(profs):
             self.sect(p, 1.8 + min(i, 5) * 0.35)
-            y = 90 + 22 * i
+            y = 103 + 21 * i                                     # ниже заголовка карточки (он занимает y 85–97)
             rect = QRectF(76, y, 276, 19)
             hid = f"pf:apply:{i}"
             self.reg(hid, 76, y, 276, 19)
@@ -3714,7 +3815,7 @@ class MainWindow(QWidget):
                 c.set_many(**copy.deepcopy(LIBRARY[int(arg)][1]))
         elif hid == "grid:draw":
             cell = (int((pt.x() - GX0) // GCELL), int((pt.y() + self._sc - GY0) // GCELL))
-            self._paint_val = (cell[1] * GRID + cell[0]) not in c["cells"]
+            self._paint_val = (cell[1] * GRID + cell[0]) not in self.grid_cells()
             self.drag = "grid"
             self._grid_apply(pt, self._paint_val)
         elif hid == "tog:sym":
@@ -3724,7 +3825,7 @@ class MainWindow(QWidget):
             c.set_many(**self._to_custom(cells=[]))
         elif hid == "draw:center":
             mid = (GRID // 2) * GRID + GRID // 2
-            cells = set(c["cells"])
+            cells = self.grid_cells()
             c.set_many(**self._to_custom(cells=sorted(cells - {mid} if mid in cells else cells | {mid})))
         elif hid == "tog:auto":
             new = not c["autostart"]
@@ -3783,7 +3884,7 @@ class MainWindow(QWidget):
                     c.save_profile(i)
                 elif action == "del":
                     name = c["profiles"][i]["name"]
-                    if QMessageBox.question(self, "Delete profile", f"Delete “{name}”?") == QMessageBox.Yes:
+                    if confirm_dialog(self, "Delete profile", f"Delete “{name}”?", "Delete", "Cancel"):
                         c.delete_profile(i)
 
     def wheelEvent(self, e):

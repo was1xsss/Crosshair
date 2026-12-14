@@ -51,7 +51,7 @@ CONFIG_PATH = Path.home() / "crosshair_config.json"
 LOG_PATH = Path.home() / "crosshair_error.log"
 SERVER_NAME = "wQsCrosshairOverlay"
 BRAND = "Crosshair"
-VERSION = "v2.6"                  # единственное место с версией; сравнивается числами (v2.10 > v2.9)
+VERSION = "v2.6.1"                  # единственное место с версией; сравнивается числами (v2.10 > v2.9)
 
 DEFAULTS = {
     "visible": True,
@@ -919,6 +919,27 @@ def confirm_dialog(parent, title, text, yes_text="Yes", no_text="No"):
     return dlg.exec_() == QDialog.Accepted
 
 
+def dark_titlebar(widget, bg=None, fg=None):
+    """Тёмная системная полоска заголовка окна (Windows 10 1809+ / 11). Кнопки окна остаются стандартными.
+    На других системах и старых Windows ничего не делает."""
+    if not IS_WIN:
+        return
+    try:
+        hwnd = int(widget.winId())
+        dwm = ctypes.windll.dwmapi
+        dwm.DwmSetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+        on = ctypes.c_int(1 if T.get("dark", True) else 0)
+        for attr in (20, 19):                                  # DWMWA_USE_IMMERSIVE_DARK_MODE (19 — до сборки 18985)
+            if dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(on), 4) == 0:
+                break
+        for attr, col in ((35, bg), (36, fg)):                 # цвет заголовка и текста (Windows 11)
+            if col is not None:
+                ref = ctypes.c_uint(col.red() | (col.green() << 8) | (col.blue() << 16))
+                dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(ref), 4)
+    except Exception:
+        pass
+
+
 def ask_install(info):
     box = QMessageBox(QMessageBox.Question, "Crosshair update",
                       f"Crosshair {info['version']} is available (you have {VERSION}).\n\n"
@@ -929,6 +950,7 @@ def ask_install(info):
     box.setWindowIcon(make_tray_icon())
     box.setStyleSheet(dialog_qss())
     box.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+    dark_titlebar(box, T.get("dialog"), T.get("text"))
     box.exec_()
     return box.clickedButton() is yes
 

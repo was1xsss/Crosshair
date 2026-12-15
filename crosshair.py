@@ -51,7 +51,7 @@ CONFIG_PATH = Path.home() / "crosshair_config.json"
 LOG_PATH = Path.home() / "crosshair_error.log"
 SERVER_NAME = "wQsCrosshairOverlay"
 BRAND = "Crosshair"
-VERSION = "v2.9"                  # единственное место с версией; сравнивается числами (v2.10 > v2.9)
+VERSION = "v3"                  # единственное место с версией; сравнивается числами (v2.10 > v2.9)
 
 DEFAULTS = {
     "visible": True,
@@ -1117,6 +1117,10 @@ if IS_WIN:
     _user32.GetDC.restype = wintypes.HDC
     _user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
     _user32.ReleaseDC.restype = ctypes.c_int
+    _gdi32.SetDeviceGammaRamp.argtypes = [wintypes.HDC, ctypes.c_void_p]     # без этого 64-битный HDC даёт OverflowError
+    _gdi32.SetDeviceGammaRamp.restype = wintypes.BOOL
+    _gdi32.GetDeviceGammaRamp.argtypes = [wintypes.HDC, ctypes.c_void_p]
+    _gdi32.GetDeviceGammaRamp.restype = wintypes.BOOL
     _user32.GetSystemMetrics.argtypes = [ctypes.c_int]
     _user32.GetSystemMetrics.restype = ctypes.c_int
     _gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
@@ -2323,6 +2327,7 @@ class ScreenPicker(QWidget):
 
 
 # ───────────────────────────── Display: цвет экрана ─────────────────────────────
+DISPLAY_MARK = Path.home() / ".crosshair_display_dirty"   # файл-метка: «цвет экрана изменён нами» (переживает вылет)
 RAMP_KEYS = ("bright", "contrast", "gamma", "temp", "high", "shad", "blacks", "whites", "stint", "htint")
 
 
@@ -2388,9 +2393,22 @@ class DisplayFX(QObject):
         self._timer.setInterval(2500)
         self._timer.timeout.connect(self._reapply)
         cfg.changed.connect(self.sync)
+        if IS_WIN and DISPLAY_MARK.exists():     # прошлый запуск завершился, не вернув цвета, — возвращаем сами
+            self.force_reset()
 
     def values(self):
         return {k: self.cfg["dp_" + k] for k in DP_NAMES}
+
+    def force_reset(self):
+        """Безусловно возвращает линейную гамму и нейтральную матрицу — даже если эта копия программы ничего не меняла."""
+        if not IS_WIN:
+            return
+        self._timer.stop()
+        self._ramp_write([[i * 257 for i in range(256)]] * 3)
+        if self._mag is not False:
+            self._mag_set(dp_matrix(1.0))
+        self._ramp_on = self._mat_on = False
+        _rm(DISPLAY_MARK)
 
     def toggle_bypass(self):
         self.bypass = not self.bypass
@@ -2417,6 +2435,11 @@ class DisplayFX(QObject):
         sat = dp_sat_factor(v)
         if any(v[k] != DP_DEFAULT[k] for k in RAMP_KEYS) or self._ramp_on:
             ok_r = self._ramp_write(dp_ramp(v))
+            if ok_r and not self._ramp_on:
+                try:
+                    DISPLAY_MARK.touch()
+                except OSError:
+                    pass
             self._ramp_on = self._ramp_on or ok_r
             ok = ok and ok_r
             if ok_r:
@@ -2434,9 +2457,6 @@ class DisplayFX(QObject):
         if not hdc:
             return False
         try:
-            if self._orig is None:
-                buf = (ctypes.c_ushort * 768)()
-                self._orig = buf if _gdi32.GetDeviceGammaRamp(hdc, buf) else False
             arr = (ctypes.c_ushort * 768)()
             for c in range(3):
                 for i in range(256):
@@ -2457,6 +2477,8 @@ class DisplayFX(QObject):
         if hdc:
             try:
                 _gdi32.SetDeviceGammaRamp(hdc, self._arr)
+            except Exception:
+                pass
             finally:
                 _user32.ReleaseDC(None, hdc)
 
@@ -2485,12 +2507,9 @@ class DisplayFX(QObject):
         """Возвращает экран к исходному виду (рампа и матрица), но не выгружает Magnification."""
         self._timer.stop()
         if self._ramp_on:
-            import ctypes
-            ident = [[i * 257 for i in range(256)]] * 3
-            if self._orig:
-                ident = [list(self._orig[c * 256:(c + 1) * 256]) for c in range(3)]
-            self._ramp_write(ident)
+            self._ramp_write([[i * 257 for i in range(256)]] * 3)      # линейная рампа
             self._ramp_on = False
+            _rm(DISPLAY_MARK)
         if self._mat_on:
             self._mag_set(dp_matrix(1.0))
             self._mat_on = False
@@ -4374,6 +4393,10 @@ class MainWindow(QWidget):
         act, _, idx = arg.partition(":")
         if act == "reset":
             c.reset_display()
+            if self.display:
+                self.display.bypass = False
+                self.display.force_reset()                       # вернёт цвета, даже если их оставил прошлый запуск
+                self.refresh()
         elif act == "cmp":
             if self.display:
                 self.display.toggle_bypass()

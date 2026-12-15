@@ -51,7 +51,7 @@ CONFIG_PATH = Path.home() / "crosshair_config.json"
 LOG_PATH = Path.home() / "crosshair_error.log"
 SERVER_NAME = "wQsCrosshairOverlay"
 BRAND = "Crosshair"
-VERSION = "v2.7"                  # единственное место с версией; сравнивается числами (v2.10 > v2.9)
+VERSION = "v2.9"                  # единственное место с версией; сравнивается числами (v2.10 > v2.9)
 
 DEFAULTS = {
     "visible": True,
@@ -106,6 +106,42 @@ SHAPES = {"cross": "Cross", "dot": "Dot", "circle": "Circle", "target": "Target"
 
 
 STYLE_SHAPES = [k for k in SHAPES if k != "custom"]
+
+# Вкладка Display: цветокоррекция экрана. 100 = «как есть» у насыщенности, яркости, контраста и гаммы (×100), 0 — у остальных.
+DP_NAMES = ("sat", "vib", "bright", "contrast", "gamma", "temp", "high", "shad", "blacks", "whites", "stint", "htint")
+DP_DEFAULT = {"sat": 100, "vib": 100, "bright": 100, "contrast": 100, "gamma": 100, "temp": 0,
+              "high": 0, "shad": 0, "blacks": 0, "whites": 0, "stint": 0, "htint": 0}
+DP_SETS = ("Rust", "CS2", "General", "My looks")
+MAX_LOOKS = 5
+DEFAULTS.update({"dp_" + k: v for k, v in DP_DEFAULT.items()})
+DEFAULTS.update({"dp_set": "Rust", "dp_looks": []})
+RANGES.update({"dp_sat": (0, 300), "dp_vib": (0, 350), "dp_bright": (50, 150), "dp_contrast": (50, 150),
+               "dp_gamma": (50, 200), "dp_temp": (-100, 100), "dp_high": (-100, 100), "dp_shad": (-100, 100),
+               "dp_blacks": (-100, 100), "dp_whites": (-100, 100), "dp_stint": (-100, 100), "dp_htint": (-100, 100)})
+DP_PRESETS = {      # (название, значения отличные от нейтральных, сцена для превью)
+    "Rust": (("Balanced", {}, "balanced"),
+             ("Vivid", {"sat": 221, "bright": 102, "gamma": 108, "temp": -6}, "vivid"),
+             ("Forest", {"sat": 230, "bright": 104, "contrast": 98, "gamma": 112, "temp": -14}, "forest"),
+             ("Desert", {"sat": 225, "bright": 103, "contrast": 101, "gamma": 110, "temp": 8}, "desert"),
+             ("Snow", {"sat": 215, "bright": 98, "contrast": 104, "gamma": 105, "temp": -10}, "snow")),
+    "CS2": (("Balanced", {}, "balanced"),
+            ("Clarity", {"sat": 140, "contrast": 106, "high": -8, "shad": 14, "blacks": 6}, "vivid"),
+            ("Dark rooms", {"sat": 130, "bright": 108, "gamma": 115, "shad": 22, "blacks": 10}, "forest"),
+            ("Bright sites", {"sat": 150, "bright": 98, "contrast": 104, "high": -14, "whites": -6}, "desert"),
+            ("Cold", {"sat": 160, "contrast": 103, "temp": -18, "shad": 10}, "snow")),
+    "General": (("Balanced", {}, "balanced"),
+                ("Vivid", {"sat": 170, "vib": 120, "contrast": 104}, "vivid"),
+                ("Warm", {"sat": 125, "temp": 16}, "desert"),
+                ("Cool", {"sat": 125, "temp": -16}, "snow"),
+                ("Night", {"bright": 108, "gamma": 118, "shad": 20, "temp": 10}, "forest")),
+}
+SCENES = {          # небо сверху / у горизонта, земля у горизонта / внизу
+    "balanced": ("#6f93b8", "#b9c9d6", "#6b7a52", "#4a5638"),
+    "vivid": ("#3f7fc8", "#9cc4e8", "#5f8a3a", "#3c5a27"),
+    "forest": ("#7fa0b8", "#c3d2d8", "#3f6b36", "#23421f"),
+    "desert": ("#5b9bd0", "#e6d3a8", "#c9a86a", "#9b7a45"),
+    "snow": ("#7ea6d1", "#dfe9f4", "#e9f0f7", "#b7c6d8"),
+}
 
 
 def _pix(points):
@@ -342,6 +378,8 @@ def clean(key, value):
             return value if value == ZOOM_AUTO else max(-20000, min(20000, value))
     elif key == "page_anim":
         return value if value in PAGE_ANIMS else None
+    elif key == "dp_set":
+        return value if value in DP_SETS else None
     return None
 
 
@@ -366,7 +404,7 @@ class Config(QObject):
             raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
                 for key in DEFAULTS:
-                    if key == "profiles" or key not in raw:
+                    if key in ("profiles", "dp_looks") or key not in raw:
                         continue
                     value = clean(key, raw[key])
                     if value is not None:
@@ -382,6 +420,15 @@ class Config(QObject):
                             value = clean(k, item.get(k))
                             prof[k] = copy.deepcopy(DEFAULTS[k]) if value is None else value
                         data["profiles"].append(prof)
+                looks = raw.get("dp_looks")
+                if isinstance(looks, list):
+                    for item in looks[:MAX_LOOKS]:
+                        if isinstance(item, dict):
+                            look = {"name": str(item.get("name", "")).strip()[:24] or f"Look {len(data['dp_looks']) + 1}"}
+                            for k in DP_NAMES:
+                                value = clean("dp_" + k, item.get(k))
+                                look[k] = DP_DEFAULT[k] if value is None else value
+                            data["dp_looks"].append(look)
         except (OSError, ValueError):
             pass
         return data
@@ -399,6 +446,25 @@ class Config(QObject):
     def reset(self):
         """Сброс только настроек прицела (тема, зум и профили остаются)."""
         self.set_many(**{k: copy.deepcopy(DEFAULTS[k]) for k in CROSS_KEYS})
+
+    # ── вкладка Display ──
+    def reset_display(self):
+        self.set_many(**{"dp_" + k: v for k, v in DP_DEFAULT.items()})
+
+    def save_look(self):
+        """Сохраняет текущие значения вкладки Display как «look»; при переполнении самый старый удаляется."""
+        looks = [dict(l) for l in self.data["dp_looks"]]
+        names, n = {l["name"] for l in looks}, 1
+        while f"Look {n}" in names:
+            n += 1
+        looks.append({"name": f"Look {n}", **{k: self.data["dp_" + k] for k in DP_NAMES}})
+        self.set_many(dp_looks=looks[-MAX_LOOKS:], dp_set="My looks")
+
+    def delete_look(self, i):
+        looks = [dict(l) for l in self.data["dp_looks"]]
+        if 0 <= i < len(looks):
+            del looks[i]
+            self.set("dp_looks", looks)
 
     # ── профили прицела ──
     def snapshot(self):
@@ -2256,6 +2322,197 @@ class ScreenPicker(QWidget):
         self.finished.emit()
 
 
+# ───────────────────────────── Display: цвет экрана ─────────────────────────────
+RAMP_KEYS = ("bright", "contrast", "gamma", "temp", "high", "shad", "blacks", "whites", "stint", "htint")
+
+
+def dp_neutral(v):
+    return all(v[k] == DP_DEFAULT[k] for k in DP_NAMES)
+
+
+def dp_sat_factor(v):
+    """Итоговая насыщенность: Saturation, умноженная на мягкую добавку от Vibrance (100 — без добавки)."""
+    return max(0.0, v["sat"] / 100.0 * (1.0 + (v["vib"] - 100) / 100.0 * 0.35))
+
+
+def dp_matrix(s):
+    """Цветовая матрица 5×5 (по строкам: входной канал) для Magnification API: насыщенность s, яркость по Rec.709."""
+    lum = (0.2126, 0.7152, 0.0722)
+    m = [0.0] * 25
+    for i in range(3):
+        for j in range(3):
+            m[i * 5 + j] = (1.0 - s) * lum[i] + (s if i == j else 0.0)
+    m[18] = m[24] = 1.0
+    return m
+
+
+def dp_ramp(v):
+    """Гамма-рампа 3×256 (значения 0..65535). Порядок: тона → контраст → яркость → гамма, затем температура и оттенки.
+    Windows отклоняет рампы, сильно отходящие от прямой или немонотонные, поэтому значения ограничиваются."""
+    temp = v["temp"] / 100.0
+    gains = (1.0 + 0.18 * temp, 1.0, 1.0 - 0.18 * temp)          # тёплый — больше красного, меньше синего
+    bright, contrast, inv_gamma = v["bright"] / 100.0, v["contrast"] / 100.0, 100.0 / v["gamma"]
+    out = [[0] * 256 for _ in range(3)]
+    run = [0, 0, 0]
+    for i in range(256):
+        x = i / 255.0
+        w_black, w_white = (1 - x) ** 4, x ** 4
+        w_shad, w_high = 6.75 * (1 - x) ** 2 * x, 6.75 * x ** 2 * (1 - x)
+        t = x + 0.20 * (v["blacks"] * w_black + v["shad"] * w_shad + v["high"] * w_high + v["whites"] * w_white) / 100.0
+        t = ((t - 0.5) * contrast + 0.5) * bright
+        t = max(0.0, min(1.0, t)) ** inv_gamma
+        tint = (v["stint"] * (1 - x) ** 2 + v["htint"] * x ** 2) / 100.0   # + — к пурпурному, − — к зелёному
+        shift = (0.04 * tint, -0.08 * tint, 0.04 * tint)
+        for c in range(3):
+            y = max(0.0, min(1.0, t * gains[c] + shift[c]))
+            ident = i * 257
+            val = max(ident - 32000, min(ident + 32000, int(round(y * 65535))))
+            run[c] = max(run[c], val)                                  # монотонность
+            out[c][i] = run[c]
+    return out
+
+
+class DisplayFX(QObject):
+    """Цвет экрана средствами Windows, без внедрения в игры и без драйверов: насыщенность и Vibrance — цветовая матрица
+    Magnification API (весь рабочий стол), остальное — гамма-рампа основного дисплея. При выходе всё возвращается."""
+
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg = cfg
+        self.bypass = False                      # «Compare»: временно показать картинку без обработки
+        self.state = "off"                       # off | live | original | partial | error | unsupported
+        self._sig, self._orig, self._mag = None, None, None
+        self._ramp_on = self._mat_on = False
+        self._arr = None
+        self._timer = QTimer(self)               # игры и смена режима экрана сбрасывают рампу — возвращаем свою
+        self._timer.setInterval(2500)
+        self._timer.timeout.connect(self._reapply)
+        cfg.changed.connect(self.sync)
+
+    def values(self):
+        return {k: self.cfg["dp_" + k] for k in DP_NAMES}
+
+    def toggle_bypass(self):
+        self.bypass = not self.bypass
+        self.sync()
+
+    def sync(self):
+        v = self.values()
+        vals = tuple(v.values())
+        if self.bypass and self._sig is not None and vals != self._sig[0]:
+            self.bypass = False                  # двинули ползунок — снова показываем результат
+        sig = (vals, self.bypass)
+        if sig == self._sig:
+            return
+        self._sig = sig
+        if not IS_WIN:
+            self.state = "unsupported"
+            return
+        neutral = dp_neutral(v)
+        if neutral or self.bypass:
+            self._release()
+            self.state = "original" if (self.bypass and not neutral) else "off"
+            return
+        ok = True
+        sat = dp_sat_factor(v)
+        if any(v[k] != DP_DEFAULT[k] for k in RAMP_KEYS) or self._ramp_on:
+            ok_r = self._ramp_write(dp_ramp(v))
+            self._ramp_on = self._ramp_on or ok_r
+            ok = ok and ok_r
+            if ok_r:
+                self._timer.start()
+        if abs(sat - 1.0) > 1e-3 or self._mat_on:
+            ok_m = self._mag_set(dp_matrix(sat))
+            self._mat_on = self._mat_on or ok_m
+            ok = ok and ok_m
+        self.state = "live" if ok else ("partial" if (self._ramp_on or self._mat_on) else "error")
+
+    # ── гамма-рампа ──
+    def _ramp_write(self, ramp):
+        import ctypes
+        hdc = _user32.GetDC(None)
+        if not hdc:
+            return False
+        try:
+            if self._orig is None:
+                buf = (ctypes.c_ushort * 768)()
+                self._orig = buf if _gdi32.GetDeviceGammaRamp(hdc, buf) else False
+            arr = (ctypes.c_ushort * 768)()
+            for c in range(3):
+                for i in range(256):
+                    arr[c * 256 + i] = ramp[c][i]
+            ok = bool(_gdi32.SetDeviceGammaRamp(hdc, arr))
+            if ok:
+                self._arr = arr
+            return ok
+        except Exception:
+            return False
+        finally:
+            _user32.ReleaseDC(None, hdc)
+
+    def _reapply(self):
+        if self._arr is None or not self._ramp_on or self.bypass:
+            return
+        hdc = _user32.GetDC(None)
+        if hdc:
+            try:
+                _gdi32.SetDeviceGammaRamp(hdc, self._arr)
+            finally:
+                _user32.ReleaseDC(None, hdc)
+
+    # ── Magnification API ──
+    def _mag_set(self, m):
+        import ctypes
+        from ctypes import wintypes
+        if self._mag is None:
+            try:
+                dll = ctypes.WinDLL("Magnification.dll")
+                dll.MagInitialize.restype = wintypes.BOOL
+                dll.MagUninitialize.restype = wintypes.BOOL
+                dll.MagSetFullscreenColorEffect.argtypes = [ctypes.c_void_p]
+                dll.MagSetFullscreenColorEffect.restype = wintypes.BOOL
+                self._mag = dll if dll.MagInitialize() else False
+            except (OSError, AttributeError):
+                self._mag = False
+        if not self._mag:
+            return False
+        try:
+            return bool(self._mag.MagSetFullscreenColorEffect((ctypes.c_float * 25)(*m)))   # MAGCOLOREFFECT = float[5][5]
+        except Exception:
+            return False
+
+    def _release(self):
+        """Возвращает экран к исходному виду (рампа и матрица), но не выгружает Magnification."""
+        self._timer.stop()
+        if self._ramp_on:
+            import ctypes
+            ident = [[i * 257 for i in range(256)]] * 3
+            if self._orig:
+                ident = [list(self._orig[c * 256:(c + 1) * 256]) for c in range(3)]
+            self._ramp_write(ident)
+            self._ramp_on = False
+        if self._mat_on:
+            self._mag_set(dp_matrix(1.0))
+            self._mat_on = False
+
+    def shutdown(self):
+        try:
+            self._release()
+            if self._mag:
+                self._mag.MagUninitialize()
+                self._mag = None
+        except Exception:
+            pass
+
+
+def screen_info():
+    scr = QApplication.primaryScreen()
+    if scr is None:
+        return ""
+    size, z = scr.size(), scr.devicePixelRatio()
+    return f"Display 1 · {round(size.width() * z)} × {round(size.height() * z)}, {round(scr.refreshRate())} Hz"
+
+
 # ───────────────────────────── Рисование интерфейса ─────────────────────────────
 # Окно рисуется в «дизайн-координатах» (520 × 292) и равномерно масштабируется под экран.
 DW, DH = 520.0, 292.0
@@ -2489,6 +2746,32 @@ def icon_blur(p, cx, cy, col):
         fill_path(p, streak, fade(col, a))
 
 
+def icon_display(p, cx, cy, col):
+    """Круг, залитый наполовину, — яркость и контраст."""
+    r = 6.6
+    p.setPen(QPen(col, 1.4))
+    p.setBrush(Qt.NoBrush)
+    p.drawEllipse(QPointF(cx, cy), r, r)
+    half = QPainterPath()
+    half.moveTo(cx, cy - r)
+    half.arcTo(QRectF(cx - r, cy - r, 2 * r, 2 * r), 90, -180)
+    half.closeSubpath()
+    fill_path(p, half, col)
+
+
+def sat_color(c, s):
+    lum = 0.2126 * c.redF() + 0.7152 * c.greenF() + 0.0722 * c.blueF()
+    f = lambda x: max(0.0, min(1.0, lum + (x - lum) * s))
+    return QColor.fromRgbF(f(c.redF()), f(c.greenF()), f(c.blueF()))
+
+
+def rainbow(x0, x1):
+    g = QLinearGradient(x0, 0, x1, 0)
+    for t, col in ((0.0, "#ffffff"), (0.25, "#ffe14d"), (0.5, "#ff7a45"), (0.75, "#d65bff"), (1.0, "#4da6ff")):
+        g.setColorAt(t, QColor(col))
+    return g
+
+
 def draw_text(p, rect, text, px, color, weight=50, align=Qt.AlignCenter):
     p.setFont(ui_font(px, weight))
     p.setPen(color)
@@ -2573,11 +2856,18 @@ EDIT_KEYS = ("color", "custom_accent", "custom_bg", "custom_text")
 TOGGLE_KEYS = {"tog:overlay": "visible", "tog:dot": "center_dot", "tog:outline": "outline",
                "tog:zoom": "zoom_enabled", "tog:zsmooth": "zoom_smooth", "tog:mb": "mb_enabled", "tog:upd": "auto_update"}
 NAV = (("Overview", icon_home), ("Crosshair", icon_target), ("Zoom", icon_zoom), ("Motion Blur", icon_blur),
-       ("Profiles", icon_gamepad), ("Customize", icon_palette), ("More", icon_gear))
-NAV_Y = (54, 86, 118, 150, 182, 214, 246)
+       ("Display", icon_display), ("Profiles", icon_gamepad), ("Customize", icon_palette), ("More", icon_gear))
+NAV_Y = (46, 75, 104, 133, 162, 191, 220, 249)
 MB_PAGE = 3
 CROSS_PAGE = 1
+DISPLAY_PAGE = 4
 MAX_SCROLL = 270.0                    # на сколько прокручивается вкладка Crosshair вниз
+DISPLAY_SCROLL = 62.0                 # ... и вкладка Display
+SCROLL_MAX = {CROSS_PAGE: MAX_SCROLL, DISPLAY_PAGE: DISPLAY_SCROLL}
+SAT_CARD = QRectF(68, 80, 218, 72)    # вкладка Display (до прокрутки)
+VIB_CARD = QRectF(290, 80, 218, 72)
+FINE_CARD = QRectF(68, 158, 262, 178)
+SCENE_CARD = QRectF(334, 158, 174, 178)
 VIEW = QRectF(0, 33, DW, DH + 45)     # видимая область страницы (заголовок прокручивается вместе с содержимым)
 LIB_CARD = QRectF(68, 288, 440, 106)  # карточки в нижней части вкладки Crosshair (до прокрутки)
 DRAW_CARD = QRectF(68, 400, 440, 144)
@@ -2586,6 +2876,7 @@ PAGE_INFO = (("Overview", "Everything about your crosshair at a glance"),
              ("Crosshair", "Style, color, size and effects of the overlay"),
              ("Zoom", "Magnify the center of the screen in a movable window"),
              ("Motion Blur", "Blends recent frames where the image moves"),
+             ("Display", "Scenes are starting points; sliders work in any game"),
              ("Profiles", "Save crosshairs and switch between them"),
              ("Customize", "Theme, custom colors and the tab animation"),
              ("More", "About Crosshair, startup and files"))
@@ -2794,6 +3085,8 @@ class MainWindow(QWidget):
         self.upd_info, self.upd_text, self.upd_busy, self.upd_worker = None, "Not checked yet", False, None
         self.zoom = None
         self.blur = None
+        self.display = None
+        self._scr = {}                                       # запомненная прокрутка вкладок
         self.draw_sym, self._paint_val = True, True
         self._snap, self._zoom_pm, self._zoom_hits, self._zoom_sl, self._zoom_sc = False, None, [], {}, 0.0
         self._sc, self.scroll_t = 0.0, 0.0                 # прокрутка вкладки Crosshair: применённая / целевая
@@ -2846,7 +3139,8 @@ class MainWindow(QWidget):
         c = self.cfg
         d = {"tog:overlay": c["visible"], "tog:dot": c["center_dot"], "tog:outline": c["outline"],
              "tog:auto": c["autostart"], "tog:zoom": c["zoom_enabled"], "tog:zsmooth": c["zoom_smooth"],
-             "tog:mb": c["mb_enabled"], "tog:sym": self.draw_sym, "tog:upd": c["auto_update"]}
+             "tog:mb": c["mb_enabled"], "tog:sym": self.draw_sym, "tog:upd": c["auto_update"],
+             "dp:cmp": bool(self.display and self.display.bypass)}
         for r in MB_RATES:
             d[f"mr:{r}"] = c["mb_fps"] == r
         for shape in SHAPES:
@@ -2954,7 +3248,10 @@ class MainWindow(QWidget):
         if i == self.page:
             return
         self.end_edit()
+        self._scr[self.page] = self.scroll_t
         self.page = i
+        self.scroll_t = self._scr.get(i, 0.0)
+        self.anims["scroll"] = [self.scroll_t, self.scroll_t, SLOW["scroll"]]
         self._mb_sync_timer()
         self.go("navpos", float(i))
         self.replay_page_anim()
@@ -3149,23 +3446,36 @@ class MainWindow(QWidget):
         rr(p, rect, 3.5, fade(T["text"], 0.10 * h), fade(T["text"], 0.55 + 0.25 * h), 0.8)
         icon(p, rect.center().x(), rect.center().y(), mixc(T["nav_off"], T["text"], h))
 
-    def slider(self, p, hid, x0, x1, cy, value, lo, hi, setter, text=None):
+    def slider(self, p, hid, x0, x1, cy, value, lo, hi, setter, text=None, mark=None, bipolar=False, rainbow_fill=False,
+               show_text=True):
+        """mark — значение «по умолчанию» (риска на дорожке); bipolar — заливка от риски до бегунка;
+        rainbow_fill — за риской заливка радужная (Display)."""
         self._sl[hid] = (x0, x1, lo, hi, setter)
         frac = (value - lo) / float(hi - lo)
-        hx = x0 + HANDLE_R + frac * (x1 - x0 - 2 * HANDLE_R)
+        span = x1 - x0 - 2 * HANDLE_R
+        hx = x0 + HANDLE_R + frac * span
+        ox = x0 if mark is None else x0 + HANDLE_R + (mark - lo) / float(hi - lo) * span
         sid = "slider:" + hid
         self.reg(sid, x0 - 4, cy - 7, x1 - x0 + 8, 14)
         hv = max(self.hov(sid), 1.0 if self.drag == sid else 0.0)
         rr(p, QRectF(x0, cy - 1.0, x1 - x0, 2.0), 1.0, T["track"])
-        rr(p, QRectF(x0, cy - 1.0, hx - x0, 2.0), 1.0, T["accent"])
+        if bipolar:
+            rr(p, QRectF(min(ox, hx), cy - 1.0, abs(hx - ox), 2.0), 1.0, T["accent"])
+        else:
+            rr(p, QRectF(x0, cy - 1.0, hx - x0, 2.0), 1.0, T["accent"])
+            if rainbow_fill and hx - ox > 1.0:
+                rr(p, QRectF(ox, cy - 1.0, hx - ox, 2.0), 1.0, rainbow(ox, hx))
+        if mark is not None:
+            rr(p, QRectF(ox - 0.5, cy - 3.5, 1.0, 7.0), 0.5, fade(T["text"], 0.55))
         r = HANDLE_R + 0.5 * hv
         p.setPen(Qt.NoPen)
         p.setBrush(fade(T["accent"], 0.22 * hv))
         p.drawEllipse(QPointF(hx, cy), r + 2.2, r + 2.2)
         p.setBrush(T["accent"])
         p.drawEllipse(QPointF(hx, cy), r, r)
-        self.txt(p, x1 + 4, cy - 5, 32, 10, str(value) if text is None else text, 7.0, T["text"], 57,
-                 Qt.AlignVCenter | Qt.AlignRight)
+        if show_text:
+            self.txt(p, x1 + 4, cy - 5, 32, 10, str(value) if text is None else text, 7.0, T["text"], 57,
+                     Qt.AlignVCenter | Qt.AlignRight)
 
     def color_pill(self, p, x, cy, color, key, w=84.0):
         """Рамка «кружок + HEX» и кнопка пипетки справа."""
@@ -3224,15 +3534,15 @@ class MainWindow(QWidget):
     def draw_sidebar(self, p):
         pos = self.v("navpos", float(self.page))
         cy = self.nav_center(pos)
-        rr(p, QRectF(11, cy - 16, 46, 32), 6, fade(T["text"], 0.10))             # плавно «едущая» подсветка
+        rr(p, QRectF(11, cy - 14, 46, 28), 6, fade(T["text"], 0.10))             # плавно «едущая» подсветка
         rr(p, QRectF(7.0, cy - 7, 2.2, 14), 1.1, T["accent"])                    # белая отметка слева, как в PlexusX
         for i, (name, icon) in enumerate(NAV):
             c = NAV_Y[i]
             hid = f"nav:{i}"
-            self.reg(hid, 10, c - 16, 48, 32)
+            self.reg(hid, 10, c - 14.5, 48, 29)
             h, k = self.hov(hid), max(0.0, 1.0 - abs(pos - i))
             if h > 0.01 and k < 0.99:
-                rr(p, QRectF(11, c - 16, 46, 32), 6, fade(T["text"], 0.06 * h * (1 - k)))
+                rr(p, QRectF(11, c - 14, 46, 28), 6, fade(T["text"], 0.06 * h * (1 - k)))
             col = mixc(mixc(T["muted"], T["text"], h * 0.6), T["text"], k)
             p.save()
             p.translate(34, c - 5)
@@ -3265,6 +3575,8 @@ class MainWindow(QWidget):
         rr(p, HEADER, 6, T["card"], T["card_border"])
         self.txt(p, 80, 37, 260, 18, title, 12.5, T["text"], 75)
         self.txt(p, 80, 55, 300, 10, sub, 6.3, T["muted"], 50)
+        if self.page == DISPLAY_PAGE:
+            return self.draw_display_status(p)
         on = c["visible"]
         col = QColor("#3ddc84") if on else T["muted"]                            # статус «Live»
         p.setPen(QPen(col, 1.1, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
@@ -3276,6 +3588,23 @@ class MainWindow(QWidget):
             p.drawLine(QPointF(411.8, 54), QPointF(416.2, 54))
         self.txt(p, 424, 44, 80, 10, "Live" if on else "Paused", 7.2, T["text"], 75)
         self.txt(p, 424, 55, 82, 9, f"{SHAPES[c['shape']]} · {c['size']} px", 5.8, T["muted"], 50)
+
+    def draw_display_status(self, p):
+        """Справа в заголовке вкладки Display: состояние эффекта и параметры основного монитора."""
+        green = QColor("#3ddc84")
+        state = self.display.state if self.display else "off"
+        text, col = {"live": ("Live", green), "off": ("Live", green), "original": ("Original", T["muted"]),
+                     "partial": ("Partly applied", T["danger"]), "error": ("Not applied", T["danger"]),
+                     "unsupported": ("Windows only", T["danger"])}[state]
+        p.setPen(QPen(col, 1.1, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setBrush(Qt.NoBrush)
+        p.drawEllipse(QPointF(352, 54), 5.2, 5.2)
+        if col == green:
+            p.drawPolyline(QPolygonF([QPointF(349.6, 54.2), QPointF(351.4, 56.0), QPointF(354.6, 52.2)]))
+        else:
+            p.drawLine(QPointF(349.8, 54), QPointF(354.2, 54))
+        self.txt(p, 362, 44, 140, 10, text, 7.2, T["text"], 75)
+        self.txt(p, 362, 55, 144, 9, screen_info(), 5.8, T["muted"], 50)
 
     # ── Страницы ──
     def page_overview(self, p):
@@ -3422,6 +3751,127 @@ class MainWindow(QWidget):
     def toggle_row_at(self, p, x, cy, title, hid, x1):
         self.label(p, x, cy, title)
         self.toggle(p, hid, x1 - 26, cy - 6.5)
+
+    # ── Display ──
+    def tw(self, text, size, weight=50):
+        return QFontMetricsF(ui_font(size * self.s, weight)).horizontalAdvance(text) / self.s
+
+    @staticmethod
+    def dp_fmt(name, val):
+        if name in ("bright", "contrast"):
+            return f"{val}%"
+        if name == "gamma":
+            return f"{val / 100:.2f}"
+        return str(val).replace("-", "−")
+
+    def dp_looks(self):
+        """Строки списка сцен: (название, значения, сцена)."""
+        if self.cfg["dp_set"] == "My looks":
+            return [(l["name"], l, "balanced") for l in self.cfg["dp_looks"]]
+        return DP_PRESETS[self.cfg["dp_set"]]
+
+    def draw_scene(self, p, rect, scene, sat):
+        top, mid, g0, g1 = [sat_color(QColor(h), sat) for h in SCENES[scene]]
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, 3, 3)
+        hz = rect.y() + rect.height() * 0.55
+        p.save()
+        p.setClipPath(clip)
+        p.fillRect(QRectF(rect.x(), rect.y(), rect.width(), hz - rect.y()), QBrush(vgrad(rect.y(), hz, top, mid)))
+        p.fillRect(QRectF(rect.x(), hz, rect.width(), rect.bottom() - hz), QBrush(vgrad(hz, rect.bottom(), g0, g1)))
+        if scene == "forest":
+            for k in range(4):
+                x = rect.x() + 4 + k * 7
+                tree = QPainterPath()
+                tree.addPolygon(QPolygonF([QPointF(x, hz - 6), QPointF(x - 3.5, hz + 4), QPointF(x + 3.5, hz + 4)]))
+                tree.closeSubpath()
+                fill_path(p, tree, g1)
+        elif scene == "desert":
+            fill_path(p, circle_path(rect.right() - 7, rect.y() + 5, 2.6), QColor("#fff3c2"))
+            fill_path(p, circle_path(rect.x() + 10, hz + 8, 10), g1)
+        else:
+            fill_path(p, circle_path(rect.x() + rect.width() * 0.35, hz + 9, 13), g1)
+        p.restore()
+        rr(p, rect, 3, None, fade(T["text"], 0.25), 0.6)
+
+    def sat_bar(self, p, x, y, w, val):
+        rr(p, QRectF(x, y, w, 2.4), 1.2, fade(T["text"], 0.18))
+        wh = w * min(val, 100) / 300.0
+        rr(p, QRectF(x, y, wh, 2.4), 1.2, T["accent"])
+        if val > 100:
+            rr(p, QRectF(x + wh, y, w * (val - 100) / 300.0, 2.4), 1.2, rainbow(x + wh, x + w * val / 300.0))
+
+    def page_display(self, p):
+        c = self.cfg
+        self.sect(p, 1.5)
+        for card, name, title, note, marks in (
+                (SAT_CARD, "sat", "Saturation", "100 is the game as it ships", (0, 100, 200, 300)),
+                (VIB_CARD, "vib", "Vibrance", "100 is neutral", (0, 100, 350))):
+            key = "dp_" + name
+            val, (lo, hi) = c[key], RANGES[key]
+            self.card(p, card, title, note)
+            self.txt(p, card.x() + 10, card.y() + 17, 150, 28, str(val), 17, T["text"], 75)
+            self.txt(p, card.x() + 11 + self.tw(str(val), 17, 75), card.y() + 28, 20, 16, "%", 9, T["muted"], 57)
+            x0, x1, cy = card.x() + 10, card.right() - 10, card.y() + 52
+            self.slider(p, "dp" + name, x0, x1, cy, val, lo, hi, lambda v, k=key: c.set(k, v),
+                        mark=100, rainbow_fill=(name == "sat"), show_text=False)
+            for m in marks:
+                mx = x0 + HANDLE_R + (m - lo) / float(hi - lo) * (x1 - x0 - 2 * HANDLE_R)
+                al = Qt.AlignCenter if 0 < m < hi else (Qt.AlignLeft if m == lo else Qt.AlignRight)
+                bx = mx - 15 if al == Qt.AlignCenter else (x0 if al == Qt.AlignLeft else x1 - 30)
+                self.txt(p, bx, cy + 6, 30, 10, str(m), 5.6, T["muted"], 50, al | Qt.AlignVCenter)
+
+        self.sect(p, 2.5)
+        self.card(p, FINE_CARD, "Fine tune")
+        self.button(p, "dp:cmp", QRectF(208, 162, 56, 15), "Compare", self.v("dp:cmp"), 5.8)
+        self.button(p, "dp:reset", QRectF(268, 162, 54, 15), "Reset", 0.0, 5.8)
+        self.txt(p, 78, 179, 244, 20, "Contrast, highlights and shadows also change how dark it looks, not just gamma.",
+                 5.6, T["muted"], 50, int(Qt.AlignLeft) | int(Qt.AlignTop) | int(Qt.TextWordWrap))
+        cols = ((78.0, (("bright", "Brightness"), ("contrast", "Contrast"), ("high", "Highlights"),
+                        ("blacks", "Blacks"), ("stint", "Shadow tint"))),
+                (206.0, (("gamma", "Gamma"), ("temp", "Temperature"), ("shad", "Shadows"),
+                         ("whites", "Whites"), ("htint", "Highlight tint"))))
+        for x, items in cols:
+            for i, (name, title) in enumerate(items):
+                y, key = 210 + 27 * i, "dp_" + name
+                val, (lo, hi) = c[key], RANGES[key]
+                self.txt(p, x, y - 6, 74, 12, title, 6.5, T["muted"], 50)
+                self.txt(p, x + 54, y - 6, 60, 12, self.dp_fmt(name, val), 6.8, T["text"], 75, Qt.AlignVCenter | Qt.AlignRight)
+                self.slider(p, "dp" + name, x, x + 114, y + 11, val, lo, hi, lambda v, k=key: c.set(k, v),
+                            mark=DP_DEFAULT[name], bipolar=True, show_text=False)
+
+        self.sect(p, 3.2)
+        self.card(p, SCENE_CARD, "Scene presets")
+        self.button(p, "dp:save", QRectF(436, 162, 64, 15), "Save look", 0.0, 5.8)
+        box = QRectF(344, 182, 154, 18)
+        self.reg("dp:set", box.x(), box.y(), box.width(), box.height())
+        h = self.hov("dp:set")
+        rr(p, box, 4, fade(T["text"], 0.05 + 0.06 * h), fade(T["text"], 0.45), 0.8)
+        self.txt(p, 352, 182, 120, 18, c["dp_set"], 6.6, T["text"], 57)
+        p.setPen(QPen(T["text"], 1.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setBrush(Qt.NoBrush)
+        p.drawPolyline(QPolygonF([QPointF(484, 189.5), QPointF(487, 192.5), QPointF(490, 189.5)]))
+        looks = self.dp_looks()
+        if not looks:
+            self.txt(p, 344, 210, 154, 40, "No saved looks yet. Set the sliders and press Save look.", 5.9, T["muted"], 50,
+                     int(Qt.AlignLeft) | int(Qt.AlignTop) | int(Qt.TextWordWrap))
+        mine = c["dp_set"] == "My looks"
+        for i, (name, vals, scene) in enumerate(looks[:MAX_LOOKS]):
+            y = 206 + 24 * i
+            full = {k: vals.get(k, DP_DEFAULT[k]) for k in DP_NAMES}
+            hid = f"dp:look:{i}"
+            self.reg(hid, 340, y, 164, 22)
+            hv = self.hov(hid)
+            active = all(c["dp_" + k] == full[k] for k in DP_NAMES)
+            rr(p, QRectF(340, y, 164, 22), 4, fade(T["text"], 0.07 if active else 0.05 * hv))
+            if active:
+                rr(p, QRectF(337, y + 5, 2, 12), 1, T["accent"])
+            self.draw_scene(p, QRectF(344, y + 2.5, 28, 17), scene, min(2.6, dp_sat_factor(full)))
+            self.txt(p, 378, y + 1, 70, 11, name, 6.6, T["text"], 63 if active else 57)
+            self.txt(p, 448, y + 1, 38, 11, f"{full['sat']}%", 6.2, T["muted"], 50, Qt.AlignVCenter | Qt.AlignRight)
+            self.sat_bar(p, 378, y + 15, 108, full["sat"])
+            if mine:
+                self.small_button(p, f"dp:del:{i}", QRectF(489, y + 4, 12, 12), draw_close)
 
     def page_zoom(self, p):
         c = self.cfg
@@ -3673,14 +4123,14 @@ class MainWindow(QWidget):
     # ── Отрисовка ──
     def _draw_content(self, p):
         self._sc = 0.0
-        if self.page == CROSS_PAGE:
+        if self.page in SCROLL_MAX:
             self._sc = self.v("scroll")                          # заголовок прокручивается вместе с содержимым
             p.setTransform(self._base)
             p.setClipRect(VIEW, Qt.IntersectClip)                # не заходит на кнопки окна сверху
         self.sect(p, 1)
         self.draw_header(p)
-        (self.page_overview, self.page_crosshair, self.page_zoom, self.page_motion_blur, self.page_profiles,
-         self.page_customize, self.page_more)[self.page](p)
+        (self.page_overview, self.page_crosshair, self.page_zoom, self.page_motion_blur, self.page_display,
+         self.page_profiles, self.page_customize, self.page_more)[self.page](p)
 
     def _paint_zoom(self, p, clip, t):
         """Zoom: страница один раз рисуется в QPixmap, дальше кадры анимации — масштаб и прозрачность картинки.
@@ -3750,11 +4200,12 @@ class MainWindow(QWidget):
         else:
             self._zoom_pm = None
             self._draw_content(p)
-        if self.page == CROSS_PAGE:                              # тонкая полоса прокрутки справа
+        if self.page in SCROLL_MAX:                              # тонкая полоса прокрутки справа
+            mx = SCROLL_MAX[self.page]
             p.setTransform(self._base)
             p.setOpacity(1.0)
-            th = 198.0 * 202.0 / (202.0 + MAX_SCROLL)
-            rr(p, QRectF(510.2, 82 + (198.0 - th) * self._sc / MAX_SCROLL, 1.8, th), 0.9, fade(T["text"], 0.30))
+            th = 198.0 * 202.0 / (202.0 + mx)
+            rr(p, QRectF(510.2, 82 + (198.0 - th) * self._sc / mx, 1.8, th), 0.9, fade(T["text"], 0.30))
         p.resetTransform()
         p.setOpacity(1.0)
         f = self.v("fade", 0.0)
@@ -3828,6 +4279,8 @@ class MainWindow(QWidget):
             self.dismiss()
         elif kind == "nav":
             self.set_page(int(arg))
+        elif kind == "dp":
+            self._display_click(arg)
         elif hid in TOGGLE_KEYS:
             key = TOGGLE_KEYS[hid]
             c.set(key, not c[key])
@@ -3909,11 +4362,40 @@ class MainWindow(QWidget):
                         c.delete_profile(i)
 
     def wheelEvent(self, e):
-        if self.page != CROSS_PAGE:
+        mx = SCROLL_MAX.get(self.page)
+        if not mx:
             return super().wheelEvent(e)
         self.end_edit()
-        self.scroll_t = max(0.0, min(MAX_SCROLL, self.scroll_t - e.angleDelta().y() / 120.0 * 36))
+        self.scroll_t = max(0.0, min(mx, self.scroll_t - e.angleDelta().y() / 120.0 * 36))
         self.go("scroll", self.scroll_t)
+
+    def _display_click(self, arg):
+        c = self.cfg
+        act, _, idx = arg.partition(":")
+        if act == "reset":
+            c.reset_display()
+        elif act == "cmp":
+            if self.display:
+                self.display.toggle_bypass()
+                self.refresh()
+        elif act == "save":
+            c.save_look()
+        elif act == "set":
+            menu = QMenu(self)
+            menu.setStyleSheet(menu_qss())
+            for name in DP_SETS:
+                act_ = menu.addAction(name)
+                act_.setCheckable(True)
+                act_.setChecked(name == c["dp_set"])
+            chosen = menu.exec_(self.mapToGlobal(QPoint(round(344 * self.s), round((200 - self._sc - TOP) * self.s))))
+            if chosen is not None:
+                c.set("dp_set", chosen.text())
+        elif act == "look" and idx.isdigit():
+            looks = self.dp_looks()
+            if int(idx) < len(looks):
+                c.set_many(**{"dp_" + k: looks[int(idx)][1].get(k, DP_DEFAULT[k]) for k in DP_NAMES})
+        elif act == "del" and idx.isdigit():
+            c.delete_look(int(idx))
 
     # ── обновления ──
     def _set_upd_text(self, text):
@@ -4137,6 +4619,7 @@ def main():
     stage(0.60, "Загрузка Motion Blur…")
     blur = MotionBlur(cfg)
     blur.others = (overlay, zoom)
+    display = DisplayFX(cfg)
     pending, upd_text = None, "Automatic checks are off" if not cfg["auto_update"] else "Not checked yet"
     if check is not None:
         stage(0.62, "Checking for updates…")
@@ -4160,7 +4643,7 @@ def main():
         splash.show()
         ok, err = perform_update(pending, splash)
         if ok:
-            for fn in (zoom.shutdown, blur.shutdown):
+            for fn in (zoom.shutdown, blur.shutdown, display.shutdown):
                 try:
                     fn()
                 except Exception:
@@ -4190,14 +4673,17 @@ def main():
     app.aboutToQuit.connect(cfg.save)
     app.aboutToQuit.connect(zoom.shutdown)
     app.aboutToQuit.connect(blur.shutdown)
+    app.aboutToQuit.connect(display.shutdown)
     app.aboutToQuit.connect(stop_update_workers)
 
     stage(0.88, "Создание интерфейса…", False)
     window = MainWindow(cfg, hotkeys)
     window.zoom = zoom
     window.blur = blur
+    window.display = display
     window.upd_info, window.upd_text = pending, upd_text
     blur.sync()                                          # включённый ранее эффект стартует сам
+    display.sync()                                       # сохранённая цветокоррекция применяется сразу
     window.set_hotkey_error(not hotkey_ok)
     QLocalServer.removeServer(SERVER_NAME)
     server = QLocalServer()                              # повторный запуск открывает окно, а не молча закрывается

@@ -51,7 +51,7 @@ CONFIG_PATH = Path.home() / "crosshair_config.json"
 LOG_PATH = Path.home() / "crosshair_error.log"
 SERVER_NAME = "wQsCrosshairOverlay"
 BRAND = "Crosshair"
-VERSION = "v2.6.1"                  # единственное место с версией; сравнивается числами (v2.10 > v2.9)
+VERSION = "v2.7"                  # единственное место с версией; сравнивается числами (v2.10 > v2.9)
 
 DEFAULTS = {
     "visible": True,
@@ -2578,7 +2578,7 @@ NAV_Y = (54, 86, 118, 150, 182, 214, 246)
 MB_PAGE = 3
 CROSS_PAGE = 1
 MAX_SCROLL = 270.0                    # на сколько прокручивается вкладка Crosshair вниз
-VIEW = QRectF(0, 78, DW, DH)          # видимая область страницы под заголовком
+VIEW = QRectF(0, 33, DW, DH + 45)     # видимая область страницы (заголовок прокручивается вместе с содержимым)
 LIB_CARD = QRectF(68, 288, 440, 106)  # карточки в нижней части вкладки Crosshair (до прокрутки)
 DRAW_CARD = QRectF(68, 400, 440, 144)
 GX0, GY0, GCELL = 78.0, 418.0, 5.6    # сетка рисования своего прицела
@@ -3672,14 +3672,13 @@ class MainWindow(QWidget):
 
     # ── Отрисовка ──
     def _draw_content(self, p):
-        self._sc = 0.0                                           # заголовок всегда неподвижен: сдвиг прокрутки только у содержимого
-        self.sect(p, 1)
-        self.draw_header(p)
         self._sc = 0.0
         if self.page == CROSS_PAGE:
-            self._sc = self.v("scroll")
+            self._sc = self.v("scroll")                          # заголовок прокручивается вместе с содержимым
             p.setTransform(self._base)
-            p.setClipRect(VIEW, Qt.IntersectClip)                # прокручиваемое содержимое не заходит на заголовок
+            p.setClipRect(VIEW, Qt.IntersectClip)                # не заходит на кнопки окна сверху
+        self.sect(p, 1)
+        self.draw_header(p)
         (self.page_overview, self.page_crosshair, self.page_zoom, self.page_motion_blur, self.page_profiles,
          self.page_customize, self.page_more)[self.page](p)
 
@@ -3975,9 +3974,11 @@ class MainWindow(QWidget):
         if hid and hid.startswith("pf:apply:"):
             i, profs = int(hid.split(":")[2]), self.cfg["profiles"]
             if i < len(profs):
-                dlg = QInputDialog(self)
+                dlg = QInputDialog(self, Qt.Dialog | Qt.WindowTitleHint | Qt.WindowSystemMenuHint | Qt.WindowCloseButtonHint)  # без «?»
                 dlg.setStyleSheet(dialog_qss())
+                dlg.setWindowIcon(make_tray_icon())
                 dlg.setWindowTitle("Rename profile")
+                dark_titlebar(dlg, T.get("dialog"), T.get("text"))   # заголовок в цвет темы приложения
                 dlg.setLabelText("Profile name:")
                 dlg.setTextValue(profs[i]["name"])
                 if dlg.exec_() == QDialog.Accepted:
@@ -4155,29 +4156,22 @@ def main():
                 upd_text += " (earlier installs failed — use Check for updates)"
                 pending = None
     if pending is not None and "--hidden" not in sys.argv:
-        if splash is not None:
-            splash.hide()
-        if ask_install(pending):
-            splash = splash or SplashScreen(cfg)
-            splash.show()
-            ok, err = perform_update(pending, splash)
-            if ok:
-                for fn in (zoom.shutdown, blur.shutdown):
-                    try:
-                        fn()
-                    except Exception:
-                        pass
-                lock.unlock()
-                sys.exit(0)
-            splash.set_status(f"Update failed: {err}")
-            splash.end_update()
-            splash = None
-            upd_text = f"Update failed: {err}"
-            QMessageBox.warning(None, "Crosshair update", f"The update could not be installed:\n{err}\n\nStarting the installed version.")
-        else:
-            upd_text = f"Update {pending['version']} is available — press Check for updates to install"
-        if splash is not None:
-            splash.show()
+        splash = splash or SplashScreen(cfg)             # без вопроса: сразу качаем, прогресс — на экране загрузки
+        splash.show()
+        ok, err = perform_update(pending, splash)
+        if ok:
+            for fn in (zoom.shutdown, blur.shutdown):
+                try:
+                    fn()
+                except Exception:
+                    pass
+            lock.unlock()
+            sys.exit(0)
+        splash.set_status(f"Update failed: {err}")
+        splash.end_update()
+        splash = None
+        upd_text = f"Update failed: {err}"
+        QMessageBox.warning(None, "Crosshair update", f"The update could not be installed:\n{err}\n\nStarting the installed version.")
     stage(0.75, "Регистрация горячих клавиш…", False)
     hotkeys = HotkeyManager()
     hotkeys.bind("hotkey", lambda: cfg.set("visible", not cfg["visible"]))

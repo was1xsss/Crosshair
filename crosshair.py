@@ -51,7 +51,7 @@ CONFIG_PATH = Path.home() / "crosshair_config.json"
 LOG_PATH = Path.home() / "crosshair_error.log"
 SERVER_NAME = "wQsCrosshairOverlay"
 BRAND = "Crosshair"
-VERSION = "v3.1"                  # единственное место с версией; сравнивается числами (v2.10 > v2.9)
+VERSION = "v3.2"                  # единственное место с версией; сравнивается числами (v2.10 > v2.9)
 
 DEFAULTS = {
     "visible": True,
@@ -133,7 +133,7 @@ MACRO_EXTENDED = frozenset((0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D
 DEFAULTS.update({"macro_mode": "drag", "macro_toggle": "F8", "macro_key1": "F", "macro_key2": "P", "macro_confirm": "P",
                  "macro_delay": 12, "macro_hold": 10, "macro_drag": 15,
                  "macro_repeat": False})
-RANGES.update({"macro_delay": (1, 300), "macro_hold": (1, 100), "macro_drag": (5, 500)})
+RANGES.update({"macro_delay": (1, 300), "macro_hold": (1, 100), "macro_drag": (1, 500)})
 DEFAULTS.update({"dp_" + k: v for k, v in DP_DEFAULT.items()})
 DEFAULTS.update({"dp_set": "Rust", "dp_looks": []})
 RANGES.update({"dp_sat": (0, 300), "dp_vib": (0, 350), "dp_bright": (50, 150), "dp_contrast": (50, 150),
@@ -1398,9 +1398,102 @@ def _precise_wait(stop, seconds):
         time.sleep(0.001 if left > 0.002 else 0)
 
 
+def _kernel32_thread_priority():
+    """Поток макроса чуть выше обычного приоритета: меньше задержка, когда игра грузит процессор."""
+    try:
+        k = ctypes.WinDLL("kernel32")
+        k.SetThreadPriority(k.GetCurrentThread(), 2)         # THREAD_PRIORITY_HIGHEST
+    except Exception:
+        pass
+
+
+class _PhysInput:
+    """Физическое состояние клавиш и кнопок мыши без учёта событий самого макроса (SendInput помечен как injected).
+    Нужно для Hold repeat: макрос сам «отпускает» и снова нажимает клавишу редакта, а GetAsyncKeyState этого не отличает.
+    Хук ставится только на нужный тип ввода (клавиатура или мышь — по клавише редакта) и только пока включён Hold repeat.
+    Низкоуровневые хуки только читают события и сразу пропускают их дальше — ничего не блокируют и не меняют; они
+    работают в отдельном потоке этой программы, в процесс игры ничего не внедряется."""
+
+    def __init__(self, vk):
+        self.vk, self.state, self.ok, self._tid = vk, {}, False, 0
+        self._ready, self._keep = threading.Event(), []
+
+    def down(self, vk):
+        return self.state.get(vk, False)
+
+    def start(self):
+        threading.Thread(target=self._run, name="PhysInput", daemon=True).start()
+        self._ready.wait(2.0)
+        return self.ok
+
+    def stop(self):
+        if self._tid:
+            ctypes.WinDLL("user32").PostThreadMessageW(self._tid, 0x0012, 0, 0)      # WM_QUIT
+
+    def _run(self):
+        try:
+            user32, kernel32 = ctypes.WinDLL("user32", use_last_error=True), ctypes.WinDLL("kernel32")
+            lres = ctypes.c_ssize_t
+            proc = ctypes.WINFUNCTYPE(lres, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+            user32.SetWindowsHookExW.argtypes = [ctypes.c_int, proc, ctypes.c_void_p, wintypes.DWORD]
+            user32.SetWindowsHookExW.restype = ctypes.c_void_p
+            user32.CallNextHookEx.argtypes = [ctypes.c_void_p, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+            user32.CallNextHookEx.restype = lres
+            user32.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
+            kernel32.GetModuleHandleW.restype = ctypes.c_void_p
+
+            class KBD(ctypes.Structure):
+                _fields_ = [("vk", wintypes.DWORD), ("scan", wintypes.DWORD), ("flags", wintypes.DWORD),
+                            ("time", wintypes.DWORD), ("extra", ctypes.c_size_t)]
+
+            class MSL(ctypes.Structure):
+                _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG), ("data", wintypes.DWORD),
+                            ("flags", wintypes.DWORD), ("time", wintypes.DWORD), ("extra", ctypes.c_size_t)]
+
+            buttons = {0x201: (1, True), 0x202: (1, False), 0x204: (2, True), 0x205: (2, False),
+                       0x207: (4, True), 0x208: (4, False)}
+
+            def on_key(code, wp, lp):
+                if code >= 0:
+                    e = ctypes.cast(lp, ctypes.POINTER(KBD)).contents
+                    if e.vk == self.vk and not e.flags & 0x10:                   # LLKHF_INJECTED
+                        self.state[e.vk] = wp in (0x100, 0x104)
+                return user32.CallNextHookEx(None, code, wp, lp)
+
+            def on_mouse(code, wp, lp):
+                if code >= 0:
+                    e = ctypes.cast(lp, ctypes.POINTER(MSL)).contents
+                    if not e.flags & 0x01:                                       # LLMHF_INJECTED
+                        b = buttons.get(wp)
+                        if b is None and wp in (0x20B, 0x20C):                   # боковые кнопки: XBUTTON1 -> 5, XBUTTON2 -> 6
+                            b = (4 + (e.data >> 16), wp == 0x20B)
+                        if b:
+                            self.state[b[0]] = b[1]
+                return user32.CallNextHookEx(None, code, wp, lp)
+
+            self._keep = [proc(on_key), proc(on_mouse)]
+            hmod = kernel32.GetModuleHandleW(None)
+            hooks = [user32.SetWindowsHookExW(14 if self.vk in (1, 2, 4, 5, 6) else 13,
+                                              self._keep[1 if self.vk in (1, 2, 4, 5, 6) else 0], hmod, 0)]
+            self._tid, self.ok = kernel32.GetCurrentThreadId(), all(hooks)
+            self._ready.set()
+            if self.ok:
+                msg = wintypes.MSG()
+                while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                    pass
+            for h in hooks:
+                if h:
+                    user32.UnhookWindowsHookEx(h)
+        except Exception:
+            self.ok = False
+        finally:
+            self._ready.set()
+
+
 class MacroEngine(QObject):
     """Макросы редактирования. Пока макрос выключен, потока нет и клавиши не опрашиваются.
-    Запуск: поток следит за состоянием «первой клавиши» (GetAsyncKeyState), ничего не перехватывая и не блокируя.
+    Запуск: поток следит за состоянием клавиши редакта (физическим — через читающие хуки _PhysInput, либо GetAsyncKeyState
+    если хуки не встали), ничего не перехватывая и не блокируя.
     Действия отправляются через SendInput как обычный ввод; в процесс игры ничего не внедряется."""
     state_changed = pyqtSignal()
 
@@ -1408,6 +1501,7 @@ class MacroEngine(QObject):
         super().__init__()
         self.cfg, self.enabled, self.running = cfg, False, False
         self._stop = threading.Event()
+        self._phys, self._phys_want = None, 0
 
     @property
     def state(self):
@@ -1477,17 +1571,35 @@ class MacroEngine(QObject):
 
     # ── сценарии ──
     # Клавиша редакта (macro_key1) нажимается самим игроком, макрос её не перехватывает. В Fortnite включено «Auto Confirm
-    # Edits: Edit»: правка подтверждается, когда клавиша редакта отпущена. Поэтому макрос только выбирает клетки кликом.
+    # Edits: Edit»: правка подтверждается, когда клавиша редакта отпущена. Поэтому макрос выбирает клетки кликом, а при
+    # Hold repeat сам «отпускает» и снова нажимает клавишу редакта, пока игрок физически держит её.
+    def _down(self, vk):                                     # клавиша зажата игроком (события макроса не считаются)
+        ph = self._phys
+        return ph.down(vk) if ph and ph.vk == vk else bool(_user32.GetAsyncKeyState(vk) & 0x8000)
+
+    def _sync_phys(self, vk):                                # хуки нужны только для Hold repeat; в остальных режимах их нет
+        want = vk if (vk and self.cfg["macro_repeat"] and self.cfg["macro_mode"] != "drag") else 0
+        if want == self._phys_want:
+            return
+        self._phys_want = want
+        if self._phys:
+            self._phys.stop()
+            self._phys = None
+        if want:
+            ph = _PhysInput(want)
+            self._phys = ph if ph.start() else None          # без хука Hold repeat не работает, остальное — как обычно
+
     def _play(self, stop, vk1, held):
         c = self.cfg
         mode = c["macro_mode"]
         d, h, start = c["macro_delay"] / 1000.0, c["macro_hold"] / 1000.0, c["macro_drag"] / 1000.0
+        repeat = bool(c["macro_repeat"]) and mode != "drag" and self._phys is not None
 
         def wait(t):
             _precise_wait(stop, t)
 
-        def edit_down():                                     # клавиша редакта сейчас зажата игроком
-            return bool(_user32.GetAsyncKeyState(vk1) & 0x8000)
+        def edit_down():
+            return self._down(vk1)
 
         def click():
             self._btn(True, held)
@@ -1501,12 +1613,25 @@ class MacroEngine(QObject):
             click()
             return True
 
-        def wait_release(limit=3.0):                         # ждём, пока игрок отпустит клавишу редакта (подтверждение)
-            end = time.perf_counter() + limit
-            while edit_down():
-                if stop.is_set() or time.perf_counter() > end:
-                    return False
-                time.sleep(0.0005)
+        def finish():                                        # подтвердить редакт; False — сценарий закончен
+            if not repeat:                                   # игрок отпускает клавишу сам
+                end = time.perf_counter() + 3.0
+                while edit_down():
+                    if stop.is_set() or time.perf_counter() > end:
+                        return False
+                    time.sleep(0.0005)
+                return True
+            self._key(vk1, False, held)                      # Hold repeat: подтверждаем сами, игрок продолжает держать
+            wait(d)
+            return True
+
+        def reopen():                                        # Hold repeat: снова открыть редакт, если игрок всё ещё держит
+            if not edit_down():
+                return False
+            self._key(vk1, True, held)
+            if not edit_down():                              # отпустил ровно в этот момент — не оставляем клавишу «зажатой»
+                self._key(vk1, False, held)
+                return False
             return True
 
         try:
@@ -1516,33 +1641,57 @@ class MacroEngine(QObject):
                     return
                 self._btn(True, held)
                 while edit_down() and not stop.is_set():
-                    time.sleep(0.0005)
+                    time.sleep(0)                            # без сна: ЛКМ отпускается сразу вслед за клавишей редакта
                 self._btn(False, held)                       # отпустили редакт — правка подтвердилась сама
-            elif mode == "build":                            # Auto Build: один нажим — выбор клетки под прицелом и подтверждение
-                select()
-            elif mode == "edit":                             # Double Edit: один нажим — сначала конус, затем пол под ним
-                if not select() or not wait_release():       # 1-й редакт: клик по клетке, подтверждение при отпускании
-                    return
-                wait(d)                                      # пауза, пока применится первый редакт
-                self._key(vk1, True, held)                   # 2-й редакт: макрос сам нажимает клавишу редакта
-                wait(d)
-                click()
-                self._key(vk1, False, held)                  # отпускание — подтверждение второго редакта
-            else:                                            # Shotgun: выбор клетки, подтверждение, затем один выстрел
-                if not select() or not wait_release():
-                    return
-                wait(d)
-                click()
+                return
+            while not stop.is_set():
+                if mode == "build":                          # Auto Build: выбор клетки под прицелом и подтверждение
+                    if not select():
+                        return
+                    if not repeat:
+                        return
+                    if not finish() or not reopen():         # следующий конус под прицелом
+                        return
+                elif mode == "edit":                         # Double Edit: сначала конус, затем пол под ним
+                    if not select() or not finish():
+                        return
+                    if repeat:
+                        if not reopen():
+                            return
+                    else:
+                        wait(d)                              # пауза, пока применится первый редакт
+                        self._key(vk1, True, held)           # 2-й редакт: макрос сам нажимает клавишу редакта
+                    wait(d)
+                    click()
+                    self._key(vk1, False, held)              # отпускание — подтверждение второго редакта
+                    if not repeat:
+                        return
+                    wait(d)
+                    if not reopen():
+                        return
+                else:                                        # Shotgun: выбор клетки, подтверждение, затем один выстрел
+                    if not select() or not finish():
+                        return
+                    wait(d)
+                    click()
+                    if not repeat:
+                        return
+                    wait(d)
+                    if not reopen():
+                        return
         except _MacroStop:
             pass
 
     def _loop(self, stop):
         _winmm.timeBeginPeriod(1)
         held, was = set(), False
+        self._phys, self._phys_want = None, 0
         try:
+            _kernel32_thread_priority()
             while not stop.is_set():
                 vk = macro_vk(self.cfg["macro_key1"])
-                down = bool(vk) and bool(_user32.GetAsyncKeyState(vk) & 0x8000)
+                self._sync_phys(vk)
+                down = bool(vk) and self._down(vk)
                 if down and not was and not self._own_window_active():
                     self.running = True
                     self.state_changed.emit()
@@ -1552,9 +1701,9 @@ class MacroEngine(QObject):
                         self._release(held)
                         self.running = False
                         self.state_changed.emit()
-                    down = bool(_user32.GetAsyncKeyState(vk) & 0x8000)   # повтор только после отпускания клавиши
+                    down = self._down(vk)                                # повтор только после отпускания клавиши
                 was = down
-                stop.wait(0.002)
+                stop.wait(0.001)
         except Exception:
             try:
                 with open(LOG_PATH, "a", encoding="utf-8") as f:
@@ -1568,6 +1717,9 @@ class MacroEngine(QObject):
                 self._release(held)
             except Exception:
                 pass
+            if self._phys:
+                self._phys.stop()
+            self._phys, self._phys_want = None, 0
             _winmm.timeEndPeriod(1)
 
 
@@ -4299,303 +4451,7 @@ class MainWindow(QWidget):
             self.txt(p, 78, 167, 420, 12, self.hk_err, 5.8, T["danger"], 57, Qt.AlignVCenter | Qt.AlignRight)
         self.label(p, 78, 191, "Edit key", 6.6)
         self.hotkey_pill(p, "macro_key1", 124, 182, c["macro_key1"])
-        self.txt(p, 78, 208, 420, 10, "Hold or tap the edit key in game; releasing it confirms the edit.", 5.5, T["muted"], 50)
-        self.sect(p, 3.5)
-        self.card(p, BOTTOM)
-        self.txt(p, 78, 244, 424, 30, "Closing this window keeps Crosshair running in the tray. Right-click the tray icon to quit.",
-                 6.3, T["muted"], 50, Qt.AlignVCenter | Qt.AlignLeft)
-
-    def page_crosshair(self, p):
-        c = self.cfg
-        self.sect(p, 1.5)
-        self.card(p, LEFT, "Style", "5 styles")
-        for i, shape in enumerate(STYLE_SHAPES):
-            self.style_button(p, shape, QRectF(78 + 55 * i, 100, 51, 20))
-        self.sect(p, 2.5)
-        self.label(p, 78, 138, "Color")
-        self.color_pill(p, 150, 138, c["color"], "color", 84)
-        self.label(p, 78, 156, "Size")
-        self.slider(p, "size", 130, 322, 156, c["size"], *RANGES["size"], lambda v: c.set("size", v))
-        self.label(p, 78, 172, "Thickness")
-        self.slider(p, "thickness", 130, 322, 172, c["thickness"], *RANGES["thickness"], lambda v: c.set("thickness", v))
-        self.label(p, 78, 188, "Opacity")
-        self.slider(p, "opacity", 130, 322, 188, c["opacity"], *RANGES["opacity"], lambda v: c.set("opacity", v), f"{c['opacity']}%")
-        self.label(p, 78, 204, "Center gap")
-        self.slider(p, "gap", 130, 322, 204, c["gap"], *RANGES["gap"], lambda v: c.set("gap", v))
-        self.sect(p, 3.0)
-        self.card(p, RIGHT, "Live preview")
-        box = QRectF(376, 100, 122, 58)
-        rr(p, box, 4, None, fade(T["text"], 0.5), 0.8)
-        self.crosshair_preview(p, box.center().x(), box.center().y())
-        self.toggle_row_at(p, 376, 172, "Enabled", "tog:overlay", 498)
-        self.toggle_row_at(p, 376, 190, "Center dot", "tog:dot", 498)
-        self.toggle_row_at(p, 376, 208, "Outline", "tog:outline", 498)
-        self.sect(p, 3.8)
-        self.card(p, BOTTOM)
-        self.label(p, 78, 259, "Hotkey")
-        self.hotkey_pill(p, "hotkey", 130, 250, c["hotkey"])
-        self.txt(p, 236, 246, 160, 26, "Press it in any game to show or hide the crosshair.", 5.9, T["muted"], 50,
-                 int(Qt.AlignLeft) | int(Qt.AlignVCenter) | int(Qt.TextWordWrap))
-        self.button(p, "reset:fx", QRectF(404, 250, 96, 18), "Reset crosshair")
-        if self.hk_err:
-            self.txt(p, 130, 268, 270, 9, self.hk_err, 5.8, T["danger"], 57)
-        self.crosshair_extra(p)
-
-    def crosshair_extra(self, p):
-        """Нижняя часть вкладки Crosshair (доступна прокруткой): библиотека прицелов и рисование своего."""
-        c = self.cfg
-        self.sect(p, 4.0)
-        self.card(p, LIB_CARD, "Library", f"{len(LIBRARY)} crosshairs")
-        for i, (name, prm) in enumerate(LIBRARY):
-            x, y = 78 + 71.2 * (i % 6), 306 + 43 * (i // 6)
-            rect = QRectF(x, y, 64, 39)
-            hid = f"lib:{i}"
-            self.reg(hid, x, y, 64, 39)
-            h, on = self.hov(hid), all(c[k] == v for k, v in prm.items())
-            rr(p, rect, 4, fade(T["text"], 0.08 * h + (0.10 if on else 0)), T["accent"] if on else fade(T["text"], 0.3),
-               0.9 if on else 0.7)
-            pc = dict(c.data)
-            pc.update(prm)
-            pc["size"], pc["gap"] = pc["size"] * 0.7, pc["gap"] * 0.7
-            if pc["shape"] == "custom":
-                pc["size"], pc["gap"] = 16, 0
-            pc["thickness"] = max(0.5, pc["thickness"] * 0.7)
-            pc["cell_px"] = min(pc["cell_px"] * 0.9, 1.8)
-            paint_crosshair(p, build_path(pc, x + 32, y + 14, 1e6), c, 0.6)
-            self.txt(p, x, y + 26, 64, 11, name, 5.7, T["text"] if on else T["muted"], 57, Qt.AlignCenter)
-        self.sect(p, 4.5)
-        self.card(p, DRAW_CARD, "Draw your own")
-        side = GRID * GCELL
-        rr(p, QRectF(GX0 - 1.5, GY0 - 1.5, side + 3, side + 3), 2, fade(T["text"], 0.04), fade(T["text"], 0.4), 0.7)
-        self.reg("grid:draw", GX0, GY0, side, side)
-        p.setPen(QPen(fade(T["text"], 0.08), 0.4))
-        for i in range(1, GRID):
-            p.drawLine(QPointF(GX0 + i * GCELL, GY0), QPointF(GX0 + i * GCELL, GY0 + side))
-            p.drawLine(QPointF(GX0, GY0 + i * GCELL), QPointF(GX0 + side, GY0 + i * GCELL))
-        mid = GRID // 2
-        rr(p, QRectF(GX0 + mid * GCELL, GY0 + mid * GCELL, GCELL, GCELL), 0, None, fade(T["text"], 0.45), 0.6)
-        p.setPen(Qt.NoPen)
-        p.setBrush(T["accent"])
-        for i in self.grid_cells():
-            p.drawRect(QRectF(GX0 + (i % GRID) * GCELL, GY0 + (i // GRID) * GCELL, GCELL, GCELL))
-        self.label(p, 206, 426, "Pixel size")
-        self.slider(p, "cell_px", 206, 316, 442, c["cell_px"], *RANGES["cell_px"], lambda v: c.set("cell_px", v))
-        self.toggle_row_at(p, 206, 464, "Symmetry", "tog:sym", 350)
-        self.button(p, "draw:clear", QRectF(206, 480, 68, 18), "Clear")
-        self.button(p, "draw:center", QRectF(280, 480, 68, 18), "Center dot")
-        self.txt(p, 206, 504, 150, 30, "Click or drag to draw, right-click to erase.", 5.9, T["muted"], 50,
-                 int(Qt.AlignLeft) | int(Qt.AlignTop) | int(Qt.TextWordWrap))
-        box = QRectF(376, 418, 122, 58)
-        rr(p, box, 4, None, fade(T["text"], 0.5), 0.8)
-        self.crosshair_preview(p, box.center().x(), box.center().y())
-        self.txt(p, 376, 484, 124, 52, "The drawing is saved with the crosshair — store it in Profiles. Color, opacity and outline still apply.",
-                 5.9, T["muted"], 50, int(Qt.AlignLeft) | int(Qt.AlignTop) | int(Qt.TextWordWrap))
-
-    def grid_cells(self):
-        """Что сейчас показано в сетке: рисунок или растеризованный готовый прицел."""
-        return set(shape_cells(self.cfg)[0])
-
-    def _to_custom(self, **kw):
-        """Переход на свой прицел: если рисовать начали с готовой формы, она остаётся в сетке и правится дальше
-        (Size/Gap сбрасываются: 16 / 0 = рисунок 1:1)."""
-        if self.cfg["shape"] != "custom":
-            kw.update(shape="custom", size=16, gap=0, cell_px=shape_cells(self.cfg)[1])
-        return kw
-
-    def _grid_apply(self, pt, value):
-        gx, gy = int((pt.x() - GX0) // GCELL), int((pt.y() + self._sc - GY0) // GCELL)
-        if not (0 <= gx < GRID and 0 <= gy < GRID):
-            return
-        pts = {(gx, gy)}
-        if self.draw_sym:
-            pts |= {(GRID - 1 - gx, gy), (gx, GRID - 1 - gy), (GRID - 1 - gx, GRID - 1 - gy)}
-        idx = {y * GRID + x for x, y in pts}
-        cells = self.grid_cells()
-        self.cfg.set_many(**self._to_custom(cells=sorted(cells | idx if value else cells - idx)))
-
-    def toggle_row_at(self, p, x, cy, title, hid, x1):
-        self.label(p, x, cy, title)
-        self.toggle(p, hid, x1 - 26, cy - 6.5)
-
-    # ── Display ──
-    def tw(self, text, size, weight=50):
-        return QFontMetricsF(ui_font(size * self.s, weight)).horizontalAdvance(text) / self.s
-
-    @staticmethod
-    def dp_fmt(name, val):
-        if name in ("bright", "contrast"):
-            return f"{val}%"
-        if name == "gamma":
-            return f"{val / 100:.2f}"
-        return str(val).replace("-", "−")
-
-    def dp_looks(self):
-        """Строки списка сцен: (название, значения, сцена)."""
-        if self.cfg["dp_set"] == "My looks":
-            return [(l["name"], l, "balanced") for l in self.cfg["dp_looks"]]
-        return DP_PRESETS[self.cfg["dp_set"]]
-
-    def draw_scene(self, p, rect, scene, sat):
-        top, mid, g0, g1 = [sat_color(QColor(h), sat) for h in SCENES[scene]]
-        clip = QPainterPath()
-        clip.addRoundedRect(rect, 3, 3)
-        hz = rect.y() + rect.height() * 0.55
-        p.save()
-        p.setClipPath(clip)
-        p.fillRect(QRectF(rect.x(), rect.y(), rect.width(), hz - rect.y()), QBrush(vgrad(rect.y(), hz, top, mid)))
-        p.fillRect(QRectF(rect.x(), hz, rect.width(), rect.bottom() - hz), QBrush(vgrad(hz, rect.bottom(), g0, g1)))
-        if scene == "forest":
-            for k in range(4):
-                x = rect.x() + 4 + k * 7
-                tree = QPainterPath()
-                tree.addPolygon(QPolygonF([QPointF(x, hz - 6), QPointF(x - 3.5, hz + 4), QPointF(x + 3.5, hz + 4)]))
-                tree.closeSubpath()
-                fill_path(p, tree, g1)
-        elif scene == "desert":
-            fill_path(p, circle_path(rect.right() - 7, rect.y() + 5, 2.6), QColor("#fff3c2"))
-            fill_path(p, circle_path(rect.x() + 10, hz + 8, 10), g1)
-        else:
-            fill_path(p, circle_path(rect.x() + rect.width() * 0.35, hz + 9, 13), g1)
-        p.restore()
-        rr(p, rect, 3, None, fade(T["text"], 0.25), 0.6)
-
-    def sat_bar(self, p, x, y, w, val):
-        rr(p, QRectF(x, y, w, 2.4), 1.2, fade(T["text"], 0.18))
-        wh = w * min(val, 100) / 300.0
-        rr(p, QRectF(x, y, wh, 2.4), 1.2, T["accent"])
-        if val > 100:
-            rr(p, QRectF(x + wh, y, w * (val - 100) / 300.0, 2.4), 1.2, rainbow(x + wh, x + w * val / 300.0))
-
-    def page_display(self, p):
-        c = self.cfg
-        self.sect(p, 1.5)
-        for card, name, title, note, marks in (
-                (SAT_CARD, "sat", "Saturation", "100 is the game as it ships", (0, 100, 200, 300)),
-                (VIB_CARD, "vib", "Vibrance", "100 is neutral", (0, 100, 350))):
-            key = "dp_" + name
-            val, (lo, hi) = c[key], RANGES[key]
-            self.card(p, card, title, note)
-            self.txt(p, card.x() + 10, card.y() + 17, 150, 28, str(val), 17, T["text"], 75)
-            self.txt(p, card.x() + 11 + self.tw(str(val), 17, 75), card.y() + 28, 20, 16, "%", 9, T["muted"], 57)
-            x0, x1, cy = card.x() + 10, card.right() - 10, card.y() + 52
-            self.slider(p, "dp" + name, x0, x1, cy, val, lo, hi, lambda v, k=key: c.set(k, v),
-                        mark=100, rainbow_fill=(name == "sat"), show_text=False)
-            for m in marks:
-                mx = x0 + HANDLE_R + (m - lo) / float(hi - lo) * (x1 - x0 - 2 * HANDLE_R)
-                al = Qt.AlignCenter if 0 < m < hi else (Qt.AlignLeft if m == lo else Qt.AlignRight)
-                bx = mx - 15 if al == Qt.AlignCenter else (x0 if al == Qt.AlignLeft else x1 - 30)
-                self.txt(p, bx, cy + 6, 30, 10, str(m), 5.6, T["muted"], 50, al | Qt.AlignVCenter)
-
-        self.sect(p, 2.5)
-        self.card(p, FINE_CARD, "Fine tune")
-        self.button(p, "dp:cmp", QRectF(208, 162, 56, 15), "Compare", self.v("dp:cmp"), 5.8)
-        self.button(p, "dp:reset", QRectF(268, 162, 54, 15), "Reset", 0.0, 5.8)
-        self.txt(p, 78, 179, 244, 20, "Contrast, highlights and shadows also change how dark it looks, not just gamma.",
-                 5.6, T["muted"], 50, int(Qt.AlignLeft) | int(Qt.AlignTop) | int(Qt.TextWordWrap))
-        cols = ((78.0, (("bright", "Brightness"), ("contrast", "Contrast"), ("high", "Highlights"),
-                        ("blacks", "Blacks"), ("stint", "Shadow tint"))),
-                (206.0, (("gamma", "Gamma"), ("temp", "Temperature"), ("shad", "Shadows"),
-                         ("whites", "Whites"), ("htint", "Highlight tint"))))
-        for x, items in cols:
-            for i, (name, title) in enumerate(items):
-                y, key = 210 + 27 * i, "dp_" + name
-                val, (lo, hi) = c[key], RANGES[key]
-                self.txt(p, x, y - 6, 74, 12, title, 6.5, T["muted"], 50)
-                self.txt(p, x + 54, y - 6, 60, 12, self.dp_fmt(name, val), 6.8, T["text"], 75, Qt.AlignVCenter | Qt.AlignRight)
-                self.slider(p, "dp" + name, x, x + 114, y + 11, val, lo, hi, lambda v, k=key: c.set(k, v),
-                            mark=DP_DEFAULT[name], bipolar=True, show_text=False)
-
-        self.sect(p, 3.2)
-        self.card(p, SCENE_CARD, "Scene presets")
-        self.button(p, "dp:save", QRectF(436, 162, 64, 15), "Save look", 0.0, 5.8)
-        box = QRectF(344, 182, 154, 18)
-        self.reg("dp:set", box.x(), box.y(), box.width(), box.height())
-        h = self.hov("dp:set")
-        rr(p, box, 4, fade(T["text"], 0.05 + 0.06 * h), fade(T["text"], 0.45), 0.8)
-        self.txt(p, 352, 182, 120, 18, c["dp_set"], 6.6, T["text"], 57)
-        p.setPen(QPen(T["text"], 1.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        p.setBrush(Qt.NoBrush)
-        p.drawPolyline(QPolygonF([QPointF(484, 189.5), QPointF(487, 192.5), QPointF(490, 189.5)]))
-        looks = self.dp_looks()
-        if not looks:
-            self.txt(p, 344, 210, 154, 40, "No saved looks yet. Set the sliders and press Save look.", 5.9, T["muted"], 50,
-                     int(Qt.AlignLeft) | int(Qt.AlignTop) | int(Qt.TextWordWrap))
-        mine = c["dp_set"] == "My looks"
-        for i, (name, vals, scene) in enumerate(looks[:MAX_LOOKS]):
-            y = 206 + 24 * i
-            full = {k: vals.get(k, DP_DEFAULT[k]) for k in DP_NAMES}
-            hid = f"dp:look:{i}"
-            self.reg(hid, 340, y, 164, 22)
-            hv = self.hov(hid)
-            active = all(c["dp_" + k] == full[k] for k in DP_NAMES)
-            rr(p, QRectF(340, y, 164, 22), 4, fade(T["text"], 0.07 if active else 0.05 * hv))
-            if active:
-                rr(p, QRectF(337, y + 5, 2, 12), 1, T["accent"])
-            self.draw_scene(p, QRectF(344, y + 2.5, 28, 17), scene, min(2.6, dp_sat_factor(full)))
-            self.txt(p, 378, y + 1, 70, 11, name, 6.6, T["text"], 63 if active else 57)
-            self.txt(p, 448, y + 1, 38, 11, f"{full['sat']}%", 6.2, T["muted"], 50, Qt.AlignVCenter | Qt.AlignRight)
-            self.sat_bar(p, 378, y + 15, 108, full["sat"])
-            if mine:
-                self.small_button(p, f"dp:del:{i}", QRectF(489, y + 4, 12, 12), draw_close)
-
-    def draw_macro_status(self, p):
-        """Справа в заголовке вкладки Macro: включён ли макрос и какой режим выбран."""
-        green = QColor("#3ddc84")
-        state = self.macro.state if self.macro else "off"
-        text, col = {"ready": ("Ready", green), "running": ("Running", green), "off": ("Off", T["muted"]),
-                     "unsupported": ("Windows only", T["danger"])}[state]
-        p.setPen(QPen(col, 1.1, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        p.setBrush(Qt.NoBrush)
-        p.drawEllipse(QPointF(414, 54), 5.2, 5.2)
-        if col == green:
-            p.drawPolyline(QPolygonF([QPointF(411.6, 54.2), QPointF(413.4, 56.0), QPointF(416.6, 52.2)]))
-        else:
-            p.drawLine(QPointF(411.8, 54), QPointF(416.2, 54))
-        self.txt(p, 424, 44, 80, 10, text, 7.2, T["text"], 75)
-        self.txt(p, 424, 55, 82, 9, MACRO_NAMES[self.cfg["macro_mode"]], 5.8, T["muted"], 50)
-
-    # ── Macro ──
-    def page_macro(self, p):
-        c = self.cfg
-        state = self.macro.state if self.macro else "off"
-        self.sect(p, 1.5)
-        for i, m in enumerate(MACRO_MODES):                                       # четыре режима
-            hid = f"mac:mode:{m}"
-            self.button(p, hid, QRectF(68 + 111.5 * i, 80, 105.5, 24), MACRO_NAMES[m], self.v(hid), 6.8)
-        self.sect(p, 2.0)
-        act = QRectF(68, 110, 218, 46)                                            # активный режим
-        self.card(p, act)
-        self.txt(p, 78, 115, 200, 10, "Active mode", 5.8, T["muted"], 50)
-        self.txt(p, 78, 124, 200, 14, MACRO_NAMES[c["macro_mode"]], 9.6, T["text"], 75)
-        self.txt(p, 78, 140, 200, 12, MACRO_HINTS[c["macro_mode"]], 5.5, T["muted"], 50)
-        key = QRectF(290, 110, 104, 46)                                           # клавиша включения
-        self.card(p, key)
-        self.txt(p, 300, 115, 90, 10, "Toggle key", 5.8, T["muted"], 50)
-        self.hotkey_pill(p, "macro_toggle", 294, 130, c["macro_toggle"])
-        st = QRectF(398, 110, 110, 46)                                            # статус (клик — вкл/выкл)
-        self.reg("mac:toggle", st.x(), st.y(), st.width(), st.height())
-        rr(p, st, 6, mixc(T["card"], T["text"], 0.05 * self.hov("mac:toggle")), T["card_border"])
-        text, col = {"ready": ("Ready", QColor("#3ddc84")), "running": ("Running", QColor("#3ddc84")),
-                     "off": ("Off", T["muted"]), "unsupported": ("Windows only", T["danger"])}[state]
-        self.txt(p, 408, 115, 94, 10, "Status", 5.8, T["muted"], 50)
-        p.setPen(Qt.NoPen)
-        p.setBrush(col)
-        p.drawEllipse(QPointF(411.5, 133), 3.0, 3.0)
-        self.txt(p, 418, 127, 86, 12, text, 8.6, T["text"], 75)
-        self.txt(p, 408, 141, 96, 10, "click to switch", 5.4, T["muted"], 50)
-        self.sect(p, 3.0)
-        self.card(p, QRectF(68, 162, 440, 118), "Quick settings",
-                  None if self.hk_err else "set to your Fortnite edit key · Auto Confirm Edits: Edit")
-        if self.hk_err:
-            self.txt(p, 78, 167, 420, 12, self.hk_err, 5.8, T["danger"], 57, Qt.AlignVCenter | Qt.AlignRight)
-        self.label(p, 78, 191, "First", 6.6)
-        self.hotkey_pill(p, "macro_key1", 106, 182, c["macro_key1"])
-        self.label(p, 210, 191, "Second", 6.6)
-        self.hotkey_pill(p, "macro_key2", 246, 182, c["macro_key2"])
-        self.label(p, 350, 191, "Confirm", 6.6)
-        self.hotkey_pill(p, "macro_confirm", 388, 182, c["macro_confirm"])
-        self.toggle_row_at(p, 78, 208, "Hold repeat", "tog:mrep", 180)             # пока зажата первая клавиша — без пауз
-        self.txt(p, 190, 203, 310, 10, "repeats while the first key is held", 5.5, T["muted"], 50)
+        self.toggle_row_at(p, 78, 208, "Hold repeat", "tog:mrep", 180)
         self.sect(p, 3.5)
         for cy, name, hid, key_ in ((229, "Edit speed", "mdl", "macro_delay"), (248, "Click hold", "mhd", "macro_hold"),
                                     (267, "Drag start", "mdr", "macro_drag")):

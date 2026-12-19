@@ -1099,11 +1099,33 @@ def device_id():
     return hashlib.sha256(("crosshair-device-v1|" + (guid or hex(uuid.getnode()))).encode()).hexdigest()
 
 
+LICENSE_CACHE = Path.home() / ".crosshair_license"
+
+
+def _license_cache_save(nonce, sig):
+    """Запоминает подписанное сервером подтверждение: потом программа открывается и без сервера."""
+    try:
+        LICENSE_CACHE.write_text(json.dumps({"n": nonce, "s": sig}), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _license_cache_ok(dev):
+    """Подпись сервера привязана к Device ID: файл, скопированный на другой ПК, не подойдёт."""
+    try:
+        d = json.loads(LICENSE_CACHE.read_text(encoding="utf-8"))
+        msg = f"crosshair-license-v1|ok|{dev}|{d['n']}".encode()
+        return ed25519_verify(bytes.fromhex(LICENSE_PUBKEY), msg, bytes.fromhex(d["s"]))
+    except Exception:
+        return False
+
+
 def license_request(op, key=None):
     """op: 'verify' или 'activate'. Возвращает 'ok' либо код ошибки (см. LICENSE_MESSAGES)."""
     if not (LICENSE_URL.lower().startswith("https://") and re.fullmatch(r"[0-9a-f]{64}", LICENSE_PUBKEY)):
         return "config"
     dev, nonce = device_id(), secrets.token_hex(16)
+    fallback = (lambda e: "ok" if op == "verify" and _license_cache_ok(dev) else e)     # сервер недоступен — подходит сохранённое подтверждение этого ПК
     payload = {"device": dev, "nonce": nonce}
     if op == "activate":
         payload["key"] = key or ""
@@ -1113,16 +1135,19 @@ def license_request(op, key=None):
     except urllib.error.HTTPError as e:                    # 429 и 400 приходят с JSON-телом
         raw = e.read(8193)
     except (urllib.error.URLError, OSError, ValueError, UpdateError):
-        return "offline"
+        return fallback("offline")
     try:
         resp = json.loads(raw.decode("utf-8"))
         if resp.get("ok") is True:
             msg = f"crosshair-license-v1|ok|{dev}|{nonce}".encode()
-            return "ok" if ed25519_verify(bytes.fromhex(LICENSE_PUBKEY), msg, bytes.fromhex(str(resp.get("sig", "")))) else "bad_response"
+            if ed25519_verify(bytes.fromhex(LICENSE_PUBKEY), msg, bytes.fromhex(str(resp.get("sig", "")))):
+                _license_cache_save(nonce, str(resp.get("sig", "")))
+                return "ok"
+            return fallback("bad_response")
         err = resp.get("error")
     except (ValueError, AttributeError):
-        return "bad_response"
-    return err if err in LICENSE_MESSAGES else "bad_response"
+        return fallback("bad_response")
+    return err if err in LICENSE_MESSAGES else fallback("bad_response")
 
 
 class LicenseWorker(QThread):

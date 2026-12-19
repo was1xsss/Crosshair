@@ -34,6 +34,9 @@ jobs:
 
       - name: Stamp repository and version into crosshair.py
         shell: python
+        env:
+          LICENSE_URL: ${{ vars.LICENSE_URL }}
+          LICENSE_PUBKEY: ${{ vars.LICENSE_PUBKEY }}
         run: |
           import os, re
           path = "crosshair.py"
@@ -43,6 +46,11 @@ jobs:
           if os.environ["GITHUB_REF"].startswith("refs/tags/"):
               src, n = re.subn(r'(?m)^VERSION = ".*?"', 'VERSION = "' + os.environ["GITHUB_REF_NAME"] + '"', src)
               assert n == 1, "VERSION line not found"
+          for name in ("LICENSE_URL", "LICENSE_PUBKEY"):      # адрес и ПУБЛИЧНЫЙ ключ сервера лицензий (не секреты)
+              val = os.environ.get(name, "").strip()
+              assert val, f"Repository variable {name} is not set (Settings > Secrets and variables > Actions > Variables)"
+              src, n = re.subn(r'(?m)^' + name + r' = ".*?"', lambda m: name + ' = "' + val + '"', src)
+              assert n == 1, name + " line not found"
           open(path, "w", encoding="utf-8", newline="").write(src)
 
       - name: Install dependencies

@@ -16,6 +16,7 @@ import json
 import math
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -25,6 +26,7 @@ import time
 import traceback
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 
 # Дробное масштабирование (125 %, 150 % ...) без округления — центр не «плывёт».
@@ -698,11 +700,14 @@ def update_clear_failure(version):
         _state_save(data)
 
 
-def _open(url, timeout):
+def _open(url, timeout, data=None):
     """Только HTTPS (в том числе после перенаправлений GitHub на хранилище файлов)."""
     if not url.lower().startswith("https://"):
         raise UpdateError("Only HTTPS is allowed")
-    req = urllib.request.Request(url, headers={"User-Agent": f"Crosshair-Updater/{VERSION}", "Accept": "*/*"})
+    req = urllib.request.Request(url, data=data, headers={"User-Agent": f"Crosshair-Updater/{VERSION}", "Accept": "*/*"})
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+        req.add_header("ngrok-skip-browser-warning", "1")      # бесплатный ngrok иначе подсовывает страницу-предупреждение
     resp = urllib.request.urlopen(req, timeout=timeout)
     if not resp.geturl().lower().startswith("https://"):
         resp.close()
@@ -1008,6 +1013,180 @@ def _pump(seconds):
     while time.monotonic() < end:
         QApplication.processEvents()
         time.sleep(0.01)
+
+
+# ───────────────────────────── Лицензия: активация и привязка к устройству ─────────────────────────────
+# Вся проверка — на сервере. Здесь только публичный ключ: приватного ключа и админских секретов в программе нет.
+# Ответ сервера подписан (Ed25519) и привязан к случайному nonce этого запуска, поэтому локальный файл «лицензии»
+# не нужен и подделать/скопировать нечего: другой компьютер = другой Device ID = сервер не подтвердит.
+LICENSE_URL = ""                     # "https://адрес-сервера"; в GitHub Actions подставляется из переменной LICENSE_URL
+LICENSE_PUBKEY = ""                  # публичный ключ сервера (64 hex); подставляется из переменной LICENSE_PUBKEY
+LICENSE_TIMEOUT = 8.0
+KEY_FORMAT = re.compile(r"[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}")
+_RU_KEYS = dict(zip("йцукенгшщзфывапролдячсмить", "QWERTYUIOPASDFGHJKLZXCVBNM"))     # русская раскладка → те же клавиши латиницей
+LICENSE_MESSAGES = {"invalid_key": "Invalid Key", "bad_request": "Invalid Key", "device_taken": "Device Already Registered",
+                    "revoked": "License revoked", "rate_limited": "Too many attempts. Try again later",
+                    "offline": "No connection to license server", "config": "License server is not configured in this build",
+                    "bad_response": "Invalid server response", "not_licensed": ""}
+
+_P25519 = 2 ** 255 - 19
+_L25519 = 2 ** 252 + 27742317777372353535851937790883648493
+_D25519 = -121665 * pow(121666, _P25519 - 2, _P25519) % _P25519
+_I25519 = pow(2, (_P25519 - 1) // 4, _P25519)
+
+
+def _ed_x(y, sign):
+    x2 = (y * y - 1) * pow(_D25519 * y * y + 1, _P25519 - 2, _P25519) % _P25519
+    x = pow(x2, (_P25519 + 3) // 8, _P25519)
+    if (x * x - x2) % _P25519:
+        x = x * _I25519 % _P25519
+    if (x * x - x2) % _P25519 or (x == 0 and sign):
+        return None
+    return _P25519 - x if (x & 1) != sign else x
+
+
+def _ed_add(a, b):
+    A, B = (a[1] - a[0]) * (b[1] - b[0]) % _P25519, (a[1] + a[0]) * (b[1] + b[0]) % _P25519
+    C, D = 2 * a[3] * b[3] * _D25519 % _P25519, 2 * a[2] * b[2] % _P25519
+    E, F, G, H = B - A, D - C, D + C, B + A
+    return (E * F % _P25519, G * H % _P25519, F * G % _P25519, E * H % _P25519)
+
+
+def _ed_mul(k, pt):
+    q = (0, 1, 1, 0)
+    while k:
+        if k & 1:
+            q = _ed_add(q, pt)
+        pt, k = _ed_add(pt, pt), k >> 1
+    return q
+
+
+def _ed_point(raw):
+    y = int.from_bytes(raw, "little")
+    sign, y = y >> 255, y & ((1 << 255) - 1)
+    x = _ed_x(y, sign) if y < _P25519 else None
+    return None if x is None else (x, y, 1, x * y % _P25519)
+
+
+_ED_BY = 4 * pow(5, _P25519 - 2, _P25519) % _P25519
+_ED_BX = _ed_x(_ED_BY, 0)
+_ED_BASE = (_ED_BX, _ED_BY, 1, _ED_BX * _ED_BY % _P25519)
+
+
+def ed25519_verify(pub, msg, sig):
+    """Проверка подписи Ed25519 (RFC 8032) на чистом Python — без сторонних пакетов."""
+    if len(pub) != 32 or len(sig) != 64:
+        return False
+    A, R, k = _ed_point(pub), _ed_point(sig[:32]), int.from_bytes(sig[32:], "little")
+    if A is None or R is None or k >= _L25519:
+        return False
+    h = int.from_bytes(hashlib.sha512(sig[:32] + pub + msg).digest(), "little") % _L25519
+    lhs, rhs = _ed_mul(k, _ED_BASE), _ed_add(R, _ed_mul(h, A))
+    return (lhs[0] * rhs[2] - rhs[0] * lhs[2]) % _P25519 == 0 and (lhs[1] * rhs[2] - rhs[1] * lhs[2]) % _P25519 == 0
+
+
+def device_id():
+    """Устойчивый Device ID: SHA-256 от MachineGuid Windows с солью программы. Сам MachineGuid никуда не передаётся."""
+    guid = ""
+    if IS_WIN:
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography", 0,
+                                winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as k:
+                guid = str(winreg.QueryValueEx(k, "MachineGuid")[0])
+        except OSError:
+            pass
+    return hashlib.sha256(("crosshair-device-v1|" + (guid or hex(uuid.getnode()))).encode()).hexdigest()
+
+
+def license_request(op, key=None):
+    """op: 'verify' или 'activate'. Возвращает 'ok' либо код ошибки (см. LICENSE_MESSAGES)."""
+    if not (LICENSE_URL.lower().startswith("https://") and re.fullmatch(r"[0-9a-f]{64}", LICENSE_PUBKEY)):
+        return "config"
+    dev, nonce = device_id(), secrets.token_hex(16)
+    payload = {"device": dev, "nonce": nonce}
+    if op == "activate":
+        payload["key"] = key or ""
+    try:
+        with _open(LICENSE_URL.rstrip("/") + "/v1/" + op, LICENSE_TIMEOUT, json.dumps(payload).encode()) as r:
+            raw = r.read(8193)
+    except urllib.error.HTTPError as e:                    # 429 и 400 приходят с JSON-телом
+        raw = e.read(8193)
+    except (urllib.error.URLError, OSError, ValueError, UpdateError):
+        return "offline"
+    try:
+        resp = json.loads(raw.decode("utf-8"))
+        if resp.get("ok") is True:
+            msg = f"crosshair-license-v1|ok|{dev}|{nonce}".encode()
+            return "ok" if ed25519_verify(bytes.fromhex(LICENSE_PUBKEY), msg, bytes.fromhex(str(resp.get("sig", "")))) else "bad_response"
+        err = resp.get("error")
+    except (ValueError, AttributeError):
+        return "bad_response"
+    return err if err in LICENSE_MESSAGES else "bad_response"
+
+
+class LicenseWorker(QThread):
+    def __init__(self, op, key=None):
+        super().__init__()
+        self.op, self.key, self.status = op, key, "offline"
+        _WORKERS[:] = [w for w in _WORKERS if w.isRunning()] + [self]
+
+    def run(self):
+        try:
+            self.status = license_request(self.op, self.key)
+        except Exception:
+            self.status = "bad_response"
+
+
+def license_check(op, key=None):
+    w = LicenseWorker(op, key)
+    w.start()
+    while not w.isFinished():                               # окно остаётся живым, пока идёт запрос
+        QApplication.processEvents()
+        w.wait(15)
+    return w.status
+
+
+def quit_now():
+    """Полный выход: снять блокировку запуска и завершить процесс, чтобы он не оставался в памяти без иконки в трее."""
+    try:
+        if _LOCK is not None:
+            _LOCK.unlock()
+    except Exception:
+        pass
+    os._exit(0)
+
+
+def license_gate(cfg, splash):
+    """Без подтверждённой сервером лицензии дальше не пускает. Возвращает экран загрузки (он мог быть создан здесь)."""
+    status = license_check("verify")
+    if status == "ok":
+        return splash
+    splash = splash or SplashScreen(cfg)
+    splash.show()
+    splash.license_mode(LICENSE_MESSAGES.get(status, "") if status in ("offline", "config", "bad_response") else "")
+    retry = time.monotonic() + 5.0
+    while True:
+        QApplication.processEvents()
+        time.sleep(0.01)
+        if splash.quit_req:
+            quit_now()
+        key = splash.take_key()
+        if key is not None:
+            splash.license_busy(True)
+            status = license_check("activate", key)
+            splash.license_busy(False)
+        elif status == "offline" and time.monotonic() >= retry:      # нет связи: тихо проверяем снова
+            status, retry = license_check("verify"), time.monotonic() + 5.0
+            if status == "not_licensed":
+                splash.license_error("")
+        else:
+            continue
+        if status == "ok":
+            splash.license_done()
+            return splash
+        if status != "not_licensed":
+            splash.license_error(LICENSE_MESSAGES[status])
 
 
 class ConfirmDialog(QDialog):
@@ -3419,6 +3598,7 @@ class SplashScreen(QWidget):
         self.steps, self.target, self.shown = [(0.0, "Запуск…")], 0.0, 0.0
         self.done_cb, self.closing, self.t_close = None, False, 0.0
         self.upd = None                                      # режим обновления: реальные данные загрузки
+        self.lic, self.lic_key, self.quit_req = None, None, False   # режим активации: поле ключа и кнопка Activate
         self.t0 = self.last = time.monotonic()
         self.setWindowOpacity(0.0)
         self.timer = QTimer(self)
@@ -3460,6 +3640,96 @@ class SplashScreen(QWidget):
     def end_update(self):
         self.upd = None
         self.closing, self.t_close = True, time.monotonic()
+
+    # ── режим активации: поле ключа всегда на экране, пока лицензия не подтверждена ──
+    def license_mode(self, error=""):
+        k, cx = self.s, 260.0
+        py = lambda y: (y - TOP) * k
+        css_edit = (f"QLineEdit{{background:rgba(255,255,255,14);border:1px solid rgba(255,255,255,60);border-radius:{1 * k:.1f}px;"
+                    "color:#fff;selection-background-color:rgba(255,255,255,90);padding:0px;}"
+                    "QLineEdit:focus{border:1px solid rgba(255,255,255,150);}")
+        self._lic_css = (css_edit, css_edit.replace("rgba(255,255,255,60)", "rgba(255,90,90,230)").replace("rgba(255,255,255,150)", "rgba(255,90,90,255)"))
+        fw, h, y = 104.0, 6.4, 173.6                              # поле между надписью и полосой прогресса; ввод подтверждается Enter
+        x0 = cx - fw / 2
+        self.lic_edit = QLineEdit(self)
+        self.lic_edit.setPlaceholderText("XXXX-XXXX-XXXX")
+        self.lic_edit.setMaxLength(14)
+        self.lic_edit.setAlignment(Qt.AlignCenter)
+        self.lic_edit.setFont(ui_font(4.0 * k, 57))
+        self.lic_edit.setStyleSheet(css_edit)
+        self.lic_edit.setGeometry(round(x0 * k), round(py(y)), round(fw * k), round(h * k))
+        self.lic_edit.textEdited.connect(self._lic_edited)
+        self.lic_edit.returnPressed.connect(self._lic_submit)
+        self.lic = {"error": error, "busy": False}
+        self.lic_edit.show()
+        self.activateWindow()
+        self.raise_()
+        self.lic_edit.setFocus()
+        self.update()
+
+    def _lic_edited(self, text):
+        text = "".join(_RU_KEYS.get(c.lower(), c) for c in text)       # при русской раскладке буквы не пропадают, а становятся латинскими
+        raw = re.sub(r"[^A-Za-z0-9]", "", text).upper()[:12]
+        fmt = "-".join(raw[i:i + 4] for i in range(0, len(raw), 4))
+        if fmt != text:
+            self.lic_edit.setText(fmt)
+        self.license_error("")
+
+    def _lic_submit(self):
+        if self.lic and not self.lic["busy"]:
+            self.lic_key = self.lic_edit.text().strip()
+            if not KEY_FORMAT.fullmatch(self.lic_key):         # заведомо неверный формат — без запроса к серверу
+                self.lic_key = None
+                self.license_error(LICENSE_MESSAGES["invalid_key"])
+
+    def take_key(self):
+        key, self.lic_key = self.lic_key, None
+        return key
+
+    def license_error(self, text):
+        if self.lic is not None:
+            self.lic["error"] = text
+            self.lic_edit.setStyleSheet(self._lic_css[1 if text else 0])     # ошибка — красная рамка поля, без надписи
+            self.update()
+
+    def license_busy(self, busy):
+        if self.lic is not None:
+            self.lic["busy"] = busy
+            self.lic_edit.setEnabled(not busy)
+            if not busy:
+                self.lic_edit.setFocus()
+
+    def license_done(self):
+        if self.lic is not None:
+            self.lic = None
+            self.lic_edit.hide()
+            self.update()
+
+    def closeEvent(self, e):
+        if self.lic is not None:                             # закрыли окно активации — программа завершается полностью
+            self.quit_req = True
+        super().closeEvent(e)
+
+    def mousePressEvent(self, e):                            # окно двигается, если зажать верхнюю полосу
+        if e.button() == Qt.LeftButton and self.lic is not None and e.x() >= 488 * self.s and e.y() <= 24 * self.s:
+            self.quit_req = True                             # крестик в правом верхнем углу
+            e.accept()
+        elif e.button() == Qt.LeftButton and e.y() <= 44 * self.s:
+            self._drag = e.globalPos() - self.frameGeometry().topLeft()
+            e.accept()
+        else:
+            super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
+        if getattr(self, "_drag", None) is not None and e.buttons() & Qt.LeftButton:
+            self.move(e.globalPos() - self._drag)
+            e.accept()
+        else:
+            super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        self._drag = None
+        super().mouseReleaseEvent(e)
 
     def _tick(self):
         now = time.monotonic()
@@ -3571,6 +3841,13 @@ class SplashScreen(QWidget):
         p.setPen(QPen(white, 1.5, Qt.SolidLine, Qt.RoundCap))
         p.drawArc(QRectF(gx + 6 - r, sy - r, 2 * r, 2 * r), int(-(time.monotonic() * 330.0 * self.k % 360.0) * 16), 100 * 16)
         self._txt(p, gx + 19, sy, label, 8.6, soft, 50)
+        if self.lic is not None:                             # режим активации: красная ошибка в самом низу экрана
+            p.resetTransform()
+            p.scale(self.s, self.s)
+            p.translate(0, -TOP)
+            p.setPen(QPen(QColor(255, 255, 255, 150), 0.9, Qt.SolidLine, Qt.RoundCap))      # маленький крестик «закрыть»
+            p.drawLine(QPointF(497, 26), QPointF(501, 30))
+            p.drawLine(QPointF(501, 26), QPointF(497, 30))
         p.end()
 
 
@@ -5234,6 +5511,7 @@ def main():
         splash = SplashScreen(cfg)
         splash.show()
     cleanup_update_dir()
+    splash = license_gate(cfg, splash)                       # без лицензии, подтверждённой сервером, программа не стартует
     check = None
     if cfg["auto_update"] and update_source_ok():            # проверка идёт в отдельном потоке, интерфейс не ждёт
         check = UpdateWorker()

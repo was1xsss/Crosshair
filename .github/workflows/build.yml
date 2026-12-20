@@ -1,3 +1,5 @@
+
+
 name: Build Crosshair.exe
 
 # Обычный push только собирает exe (артефакт для проверки) и НИЧЕГО не публикует.
@@ -87,9 +89,16 @@ jobs:
             dist/latest.json
             dist/Crosshair.exe.sha256
 
-      - name: Create DRAFT release (publish it manually on GitHub)
+      - name: Create DRAFT release or attach files to the release made on the website
         if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "$env:GITHUB_REF_NAME" dist/Crosshair.exe dist/latest.json dist/Crosshair.exe.sha256 --draft --title "Crosshair $env:GITHUB_REF_NAME" --generate-notes
+        run: |
+          gh release view "$env:GITHUB_REF_NAME" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload "$env:GITHUB_REF_NAME" dist/Crosshair.exe dist/latest.json dist/Crosshair.exe.sha256 --clobber
+          } else {
+            gh release create "$env:GITHUB_REF_NAME" dist/Crosshair.exe dist/latest.json dist/Crosshair.exe.sha256 --draft --title "Crosshair $env:GITHUB_REF_NAME" --generate-notes
+          }
+

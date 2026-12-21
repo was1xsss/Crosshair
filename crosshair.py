@@ -15,6 +15,7 @@ import hashlib
 import json
 import math
 import os
+import random
 import re
 import secrets
 import shutil
@@ -33,7 +34,7 @@ from pathlib import Path
 os.environ.setdefault("QT_SCALE_FACTOR_ROUNDING_POLICY", "PassThrough")
 
 from PyQt5.QtCore import (QAbstractNativeEventFilter, QEasingCurve, QLockFile, QObject, QPoint, QPointF,
-                          QPropertyAnimation, QRect, QRectF, QRegExp, Qt, QThread, QTimer, pyqtSignal)
+                          QPropertyAnimation, QRect, QRectF, QRegExp, QSize, Qt, QThread, QTimer, pyqtSignal, pyqtSlot)
 from PyQt5.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QIcon, QImage, QLinearGradient, QPainter, QPainterPath,
                          QPainterPathStroker, QPen, QPixmap, QPolygonF, QRadialGradient, QRegExpValidator,
                          QRegion, QTransform)
@@ -48,12 +49,11 @@ from PyQt5.QtWidgets import (QAction, QApplication, QColorDialog, QDialog, QInpu
 IS_WIN = sys.platform == "win32"
 ZOOM_LEVELS = (2, 4, 8, 16)
 ZOOM_AUTO = -99999          # «позиция окна ещё не выбрана»
-MB_RATES = (30, 60, 90, 120, 144, 165)  # частота обработки Motion Blur, Гц
 CONFIG_PATH = Path.home() / "crosshair_config.json"
 LOG_PATH = Path.home() / "crosshair_error.log"
 SERVER_NAME = "wQsCrosshairOverlay"
 BRAND = "Crosshair"
-VERSION = "v3.2"                  # единственное место с версией; сравнивается числами (v2.10 > v2.9)
+VERSION = "v3.4"                  # единственное место с версией; сравнивается числами (v2.10 > v2.9)
 
 DEFAULTS = {
     "visible": True,
@@ -86,24 +86,22 @@ DEFAULTS = {
     "menu_hotkey": "Ctrl+Shift+F9",   # открыть / скрыть главное меню
     "page_anim": "cascade",        # анимация переключения вкладок
     "anim_speed": 100,             # скорость анимаций интерфейса и экрана загрузки, % (100 = как раньше)
-    "mb_enabled": False,           # Motion Blur: главный переключатель
-    "mb_intensity": 60,            # сила размытия (длина следа), %; 0 — эффект не обрабатывается
-    "mb_sensitivity": 50,          # чувствительность к движению (порог изменения пикселя), %
-    "mb_fade": 50,                 # плавность: как долго держится след после остановки, %
-    "mb_fps": 60,                  # частота обработки: 30 | 60 | 90 | 120
     "auto_update": True,           # проверять обновления при запуске
+    "toast_enabled": True,         # всплывающее уведомление при включении / выключении макроса
+    "toast_x": ZOOM_AUTO,          # позиция уведомления (ZOOM_AUTO — слева сверху по умолчанию)
+    "toast_y": ZOOM_AUTO,
+    "toast_scale": 100,            # размер уведомления, %
 }
 CROSS_KEYS = ("shape", "size", "thickness", "gap", "color", "opacity", "center_dot", "outline", "cells", "cell_px")
 GRID = 21                   # сторона сетки рисования своего прицела (нечётная — есть центральная клетка)
-BOOL_KEYS = ("visible", "center_dot", "outline", "autostart", "zoom_enabled", "zoom_smooth", "mb_enabled", "auto_update", "macro_repeat")
+BOOL_KEYS = ("visible", "center_dot", "outline", "autostart", "zoom_enabled", "zoom_smooth", "auto_update", "macro_repeat", "toast_enabled")
 MAX_PROFILES = 6
 PAGE_ANIMS = ("cascade", "fade", "slide", "zoom", "none")
 PAGE_ANIM_NAMES = ("Cascade", "Fade", "Slide", "Zoom", "None")
 THEME_KEYS = ("theme", "custom_accent", "custom_bg", "custom_text")
 RANGES = {"size": (1, 57), "thickness": (2, 20), "gap": (0, 40), "opacity": (5, 100),
           "zoom_w": (150, 1200), "zoom_h": (120, 1200), "cell_px": (1, 8),
-          "mb_intensity": (0, 100), "mb_sensitivity": (1, 100), "mb_fade": (1, 100),
-          "anim_speed": (50, 200)}
+          "anim_speed": (50, 200), "toast_scale": (60, 200)}
 SHAPES = {"cross": "Cross", "dot": "Dot", "circle": "Circle", "target": "Target", "thin": "Thin cross", "custom": "Custom"}
 
 
@@ -428,6 +426,8 @@ def clean(key, value):
                 and all(isinstance(i, int) and not isinstance(i, bool) and 0 <= i < GRID * GRID for i in value)):
             return sorted(set(value))
     elif key == "theme":
+        if value == "newyear":                             # тестовая новогодняя тема убрана — возвращаем Violet
+            value = "violet"
         if isinstance(value, str) and value in THEMES:
             return value
     elif key in ("color", "custom_accent", "custom_bg", "custom_text"):
@@ -450,10 +450,7 @@ def clean(key, value):
     elif key == "zoom_level":
         if isinstance(value, int) and not isinstance(value, bool) and value in ZOOM_LEVELS:
             return value
-    elif key == "mb_fps":
-        if isinstance(value, int) and not isinstance(value, bool) and value in MB_RATES:
-            return value
-    elif key in ("zoom_x", "zoom_y"):
+    elif key in ("zoom_x", "zoom_y", "toast_x", "toast_y"):
         if isinstance(value, int) and not isinstance(value, bool):
             return value if value == ZOOM_AUTO else max(-20000, min(20000, value))
     elif key == "page_anim":
@@ -1019,8 +1016,8 @@ def _pump(seconds):
 # Вся проверка — на сервере. Здесь только публичный ключ: приватного ключа и админских секретов в программе нет.
 # Ответ сервера подписан (Ed25519) и привязан к случайному nonce этого запуска, поэтому локальный файл «лицензии»
 # не нужен и подделать/скопировать нечего: другой компьютер = другой Device ID = сервер не подтвердит.
-LICENSE_URL = ""                     # "https://адрес-сервера"; в GitHub Actions подставляется из переменной LICENSE_URL
-LICENSE_PUBKEY = ""                  # публичный ключ сервера (64 hex); подставляется из переменной LICENSE_PUBKEY
+LICENSE_URL = "https://crosshair-license.ishkulovkirilogpp.workers.dev"                     # "https://адрес-сервера"; в GitHub Actions подставляется из переменной LICENSE_URL
+LICENSE_PUBKEY = "6f342ad60e472c2fd9398b672444ab2d5135089831e983008860eef9fa45ce0d"                  # публичный ключ сервера (64 hex); подставляется из переменной LICENSE_PUBKEY
 LICENSE_TIMEOUT = 8.0
 KEY_FORMAT = re.compile(r"[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}")
 _RU_KEYS = dict(zip("йцукенгшщзфывапролдячсмить", "QWERTYUIOPASDFGHJKLZXCVBNM"))     # русская раскладка → те же клавиши латиницей
@@ -1486,6 +1483,14 @@ def native_click_through(hwnd: int):
         _user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
 
 
+def native_set_click_through(hwnd: int, through: bool):
+    """Окно пропускает мышь насквозь (клики и наведение уходят в игру) или обычно принимает её; без активации."""
+    if IS_WIN:
+        style = _user32.GetWindowLongW(hwnd, GWL_EXSTYLE) | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+        style = (style | WS_EX_TRANSPARENT) if through else (style & ~WS_EX_TRANSPARENT)
+        _user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
+
+
 def native_no_activate(hwnd: int):
     if IS_WIN:
         style = _user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
@@ -1665,7 +1670,7 @@ class _PhysInput:
                 return user32.CallNextHookEx(None, code, wp, lp)
 
             def on_mouse(code, wp, lp):
-                if code >= 0:
+                if code >= 0 and wp != 0x200:                                    # движения мыши не разбираем
                     e = ctypes.cast(lp, ctypes.POINTER(MSL)).contents
                     if not e.flags & 0x01:                                       # LLMHF_INJECTED
                         b = buttons.get(wp)
@@ -1845,7 +1850,7 @@ class MacroEngine(QObject):
                     return
                 self._btn(True, held)
                 while edit_down() and not stop.is_set():
-                    time.sleep(0)                            # без сна: ЛКМ отпускается сразу вслед за клавишей редакта
+                    time.sleep(0.0005)                       # короткий сон: без него цикл занимал ядро процессора целиком
                 self._btn(False, held)                       # отпустили редакт — правка подтвердилась сама
                 return
             while not stop.is_set():
@@ -1907,7 +1912,7 @@ class MacroEngine(QObject):
                         self.state_changed.emit()
                     down = self._down(vk)                                # повтор только после отпускания клавиши
                 was = down
-                stop.wait(0.001)
+                stop.wait(0.002)
         except Exception:
             try:
                 with open(LOG_PATH, "a", encoding="utf-8") as f:
@@ -1928,7 +1933,22 @@ class MacroEngine(QObject):
 
 
 # ───────────────────────────── Геометрия прицела ─────────────────────────────
+_PATH_CACHE, _OUTLINE_CACHE = {}, {}
+
+
 def cells_path(cells, cp, cx, cy, dpr, scale=1.0, gap=0.0):
+    """Контур своего прицела. Считается один раз на каждый вид: клетки сливаются в цельные фигуры,
+    поэтому обводка и отрисовка не замедляются с ростом рисунка."""
+    key = (tuple(cells), cp, cx, cy, dpr, scale, gap)
+    path = _PATH_CACHE.get(key)
+    if path is None:
+        if len(_PATH_CACHE) > 32:
+            _PATH_CACHE.clear()
+        path = _PATH_CACHE[key] = _cells_rects(cells, cp, cx, cy, dpr, scale, gap).simplified()
+    return path
+
+
+def _cells_rects(cells, cp, cx, cy, dpr, scale, gap):
     """Свой прицел: клетки сетки GRID × GRID вокруг центра. scale — размер (Size), gap — разведение
     четвертей от центра (Center gap); края клеток привязаны к физическим пикселям — линии остаются чёткими."""
     cp = cp * scale
@@ -2084,10 +2104,15 @@ def paint_crosshair(p, path, cfg, outline_w):
     """Заливка прицела; при включённой обводке — тёмный контур снаружи."""
     p.setPen(Qt.NoPen)
     if cfg["outline"]:
-        stroker = QPainterPathStroker()
-        stroker.setWidth(outline_w * 2)
+        hit = _OUTLINE_CACHE.get((id(path), outline_w))
+        if hit is None or hit[0] is not path:              # обводка — самое дорогое: считаем один раз на контур
+            stroker = QPainterPathStroker()
+            stroker.setWidth(outline_w * 2)
+            if len(_OUTLINE_CACHE) > 32:
+                _OUTLINE_CACHE.clear()
+            hit = _OUTLINE_CACHE[(id(path), outline_w)] = (path, stroker.createStroke(path).subtracted(path))
         p.setBrush(QColor(0, 0, 0, int(230 * cfg["opacity"] / 100)))
-        p.drawPath(stroker.createStroke(path).subtracted(path))
+        p.drawPath(hit[1])
     p.setBrush(crosshair_color(cfg))
     p.drawPath(path)
 
@@ -2224,7 +2249,7 @@ class FrameGrabber(QThread):
                 if img is not None:
                     self.latest = img
                     self.seq += 1
-                time.sleep(max(0.001, 1 / 70.0 - (time.perf_counter() - t0)))
+                time.sleep(max(0.001, 1 / 60.0 - (time.perf_counter() - t0)))
             else:
                 time.sleep(0.03)
         with self.lock:
@@ -2458,497 +2483,6 @@ class ZoomWindow(QWidget):
         self.cfg.set("zoom_level", ZOOM_LEVELS[max(0, min(len(ZOOM_LEVELS) - 1, i))])
 
 
-# ───────────────────────────── Motion Blur ─────────────────────────────
-# Метод: смешивание последних кадров (frame blending) на видеокарте.
-#   1. Фоновый поток снимает основной экран (GDI) в переиспользуемые буферы с заданной частотой.
-#   2. Окно-оверлей кладёт последние MB_FRAMES кадров в кольцо текстур (по одной загрузке на кадр).
-#   3. Шейдер сравнивает соседние кадры: где картинка изменилась — рисует взвешенное среднее кадров,
-#      где не менялась — пиксель полностью прозрачен, и игра видна напрямую.
-# Окно оверлея исключено из захвата, поэтому рекурсии изображения нет. В процессы игр ничего не внедряется.
-MB_FRAMES = 6                                            # сколько последних кадров участвует в смешивании
-MB_PROC_W = 1280                                         # ширина рабочего кадра: шире — уменьшается при захвате
-MB_MASK_W = 320                                          # ширина карты движения
-
-
-def mb_weights(intensity, rate, n=MB_FRAMES):
-    """Веса кадров от нового к старому, сумма = 1. Длина «выдержки» по времени почти не зависит от частоты."""
-    w = [0.0] * MB_FRAMES
-    n = max(1, min(MB_FRAMES, n))
-    if intensity <= 0 or n == 1:
-        w[0] = 1.0
-        return w
-    k = (0.25 + 0.70 * min(100, intensity) / 100.0) ** (60.0 / max(1, rate))
-    raw = [k ** i for i in range(n)]
-    total = sum(raw)
-    for i in range(n):
-        w[i] = raw[i] / total
-    return w
-
-
-def mb_log(text):
-    try:
-        with open(LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(time.strftime("%Y-%m-%d %H:%M:%S") + "\nMotion blur:\n" + text + "\n")
-    except OSError:
-        pass
-
-
-class ScreenDib:
-    """Память GDI, в которую Windows копирует кадр экрана. Создаётся и освобождается только потоком эффекта."""
-
-    def __init__(self):
-        self.dc = self.bmp = self.old = self.bits = None
-        self.size = (0, 0)
-
-    def ensure(self, w, h):
-        if self.dc and self.size == (w, h):
-            return True
-        self.free()
-        hdc = _user32.GetDC(None)
-        if not hdc:
-            return False
-        mem = _gdi32.CreateCompatibleDC(hdc)
-        bmi = BITMAPINFO()
-        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        bmi.bmiHeader.biWidth, bmi.bmiHeader.biHeight = w, -h          # сверху вниз
-        bmi.bmiHeader.biPlanes, bmi.bmiHeader.biBitCount, bmi.bmiHeader.biCompression = 1, 32, 0
-        bits = ctypes.c_void_p()
-        bmp = _gdi32.CreateDIBSection(hdc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
-        _user32.ReleaseDC(None, hdc)
-        if not mem or not bmp or not bits.value:
-            if bmp:
-                _gdi32.DeleteObject(bmp)
-            if mem:
-                _gdi32.DeleteDC(mem)
-            return False
-        self.old = _gdi32.SelectObject(mem, bmp)
-        _gdi32.SetStretchBltMode(mem, COLORONCOLOR)
-        self.dc, self.bmp, self.bits, self.size = mem, bmp, bits, (w, h)
-        return True
-
-    def free(self):
-        if self.dc:
-            _gdi32.SelectObject(self.dc, self.old)
-            _gdi32.DeleteObject(self.bmp)
-            _gdi32.DeleteDC(self.dc)
-        self.dc = self.bmp = self.old = self.bits = None
-        self.size = (0, 0)
-
-    @property
-    def addr(self):
-        return self.bits.value
-
-
-class BlurWorker:
-    """Весь эффект живёт в одном фоновом потоке на одно включение: захват экрана → смешивание последних кадров →
-    готовый кадр с прозрачностью. Окну остаётся только нарисовать его. Все буферы создаются один раз и
-    переиспользуются. stop() не ждёт: поток сам заканчивает кадр, освобождает память и завершается.
-
-    Прозрачность считается по карте движения: |кадр − прошлый кадр| на уменьшенной копии, усиленная и
-    с затуханием. Где движения нет — пиксель прозрачен, и игра видна напрямую."""
-
-    def __init__(self, cfg, notify):
-        self.cfg, self.notify = cfg, notify
-        self.stop_ev = threading.Event()
-        self.lock = threading.Lock()                         # короткая: только индексы готовых кадров
-        self.use_lock = threading.Lock()                     # держится, пока окно рисует кадр или поток освобождает память
-        self.dib = ScreenDib()
-        self.finals, self.ring, self.tiny, self.size = [], [], [], (0, 0)
-        self.head, self.have, self.th, self.dirty = -1, 0, 0, True
-        self.latest, self.reading = -1, -1
-        self.posted, self.ok, self.closed = False, True, False
-        self.thread = threading.Thread(target=self._run, name="crosshair-motion-blur", daemon=True)
-
-    def start(self):
-        self.thread.start()
-
-    def stop(self):
-        self.stop_ev.set()
-
-    def alive(self):
-        return self.thread.is_alive()
-
-    def join(self, timeout):
-        if self.thread.is_alive():
-            self.thread.join(timeout)
-
-    # ── буферы ──
-    def _alloc(self, w, h):
-        fmt = QImage.Format_ARGB32_Premultiplied
-        mw = min(MB_MASK_W, w)
-        mh = max(8, int(round(h * mw / float(w))))
-        with self.lock:
-            self.latest = -1
-        self.ring = [QImage(w, h, fmt) for _ in range(MB_FRAMES)]
-        self.tiny = [QImage(mw, mh, fmt) for _ in range(2)]
-        self.dif, self.tmp, self.mask = QImage(mw, mh, fmt), QImage(mw, mh, fmt), QImage(mw, mh, fmt)
-        self.mask.fill(QColor(0, 0, 0))
-        with self.use_lock:
-            self.finals = [QImage(w, h, fmt) for _ in range(3)]
-        self.size, self.head, self.have, self.th, self.dirty = (w, h), -1, 0, 0, True
-
-    def _reset(self):
-        self.have, self.dirty = 0, True
-        if self.mask is not None:
-            self.mask.fill(QColor(0, 0, 0))
-
-    mask = None
-
-    # ── один кадр ──
-    def _free_slot(self):
-        with self.lock:
-            return next(i for i in range(3) if i != self.latest and i != self.reading)
-
-    def _publish(self, k):
-        with self.lock:
-            self.latest = k
-            need, self.posted = not self.posted, True        # в очереди окна — не больше одного уведомления
-        if need:
-            self.notify()
-
-    def _process(self, addr, w, h):
-        c = self.cfg
-        view = QImage(sip.voidptr(addr, w * h * 4), w, h, w * 4, QImage.Format_RGB32)
-        self.head = (self.head + 1) % MB_FRAMES
-        p = QPainter(self.ring[self.head])
-        p.setCompositionMode(QPainter.CompositionMode_Source)
-        p.drawImage(0, 0, view)
-        p.end()
-        tiny = self.tiny[self.th]
-        p = QPainter(tiny)
-        p.setCompositionMode(QPainter.CompositionMode_Source)
-        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
-        p.drawImage(tiny.rect(), view)
-        p.end()
-        self.have = min(MB_FRAMES, self.have + 1)
-        if self.have < 2:
-            self.th ^= 1
-            return self._clear_out()
-        # карта движения: разница соседних кадров, усиление (чувствительность), затухание следа
-        p = QPainter(self.dif)
-        p.setCompositionMode(QPainter.CompositionMode_Source)
-        p.drawImage(0, 0, tiny)
-        p.setCompositionMode(QPainter.CompositionMode_Difference)
-        p.drawImage(0, 0, self.tiny[self.th ^ 1])
-        p.end()
-        self.th ^= 1
-        for _ in range(1 + int(round(4 * c["mb_sensitivity"] / 100.0))):      # усиление ×2 … ×32
-            p = QPainter(self.tmp)
-            p.setCompositionMode(QPainter.CompositionMode_Source)
-            p.drawImage(0, 0, self.dif)
-            p.end()
-            p = QPainter(self.dif)
-            p.setCompositionMode(QPainter.CompositionMode_Plus)
-            p.drawImage(0, 0, self.tmp)
-            p.end()
-        keep = 0.3 + 0.65 * c["mb_fade"] / 100.0
-        p = QPainter(self.mask)
-        p.setCompositionMode(QPainter.CompositionMode_SourceOver)
-        p.fillRect(self.mask.rect(), QColor(0, 0, 0, int(255 * (1.0 - keep))))
-        p.setCompositionMode(QPainter.CompositionMode_Lighten)
-        p.drawImage(0, 0, self.dif)
-        p.end()
-        gray = self.mask.convertToFormat(QImage.Format_Grayscale8)
-        bpl = gray.bytesPerLine()
-        data = gray.constBits().asstring(bpl * gray.height())
-        if max(data) < 3:                                    # движения нет — окно остаётся прозрачным, работы нет
-            return self._clear_out()
-        k = self._free_slot()
-        out = self.finals[k]
-        ws = mb_weights(c["mb_intensity"], c["mb_fps"], self.have)
-        p = QPainter(out)
-        p.setCompositionMode(QPainter.CompositionMode_Source)
-        p.drawImage(0, 0, self.ring[self.head])
-        p.setCompositionMode(QPainter.CompositionMode_SourceOver)
-        acc = ws[0]
-        for i in range(1, self.have):                        # среднее кадров: каждый следующий — с долей от суммы
-            acc += ws[i]
-            p.setOpacity(ws[i] / acc)
-            p.drawImage(0, 0, self.ring[(self.head - i) % MB_FRAMES])
-        p.setOpacity(1.0)
-        alpha = QImage(data, gray.width(), gray.height(), bpl, QImage.Format_Alpha8)
-        alpha = alpha.convertToFormat(QImage.Format_ARGB32_Premultiplied)
-        p.setCompositionMode(QPainter.CompositionMode_DestinationIn)     # прозрачность = карта движения
-        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
-        p.drawImage(out.rect(), alpha)
-        p.end()
-        self.dirty = True
-        self._publish(k)
-
-    def _clear_out(self):
-        """Один раз после движения (и после сброса) выдаём полностью прозрачный кадр."""
-        if self.dirty:
-            k = self._free_slot()
-            self.finals[k].fill(Qt.transparent)
-            self.dirty = False
-            self._publish(k)
-
-    def _grab(self):
-        sw, sh = _user32.GetSystemMetrics(0), _user32.GetSystemMetrics(1)
-        if sw < 64 or sh < 64:
-            return False
-        scale = min(1.0, MB_PROC_W / float(sw))
-        w, h = max(16, int(sw * scale)), max(16, int(sh * scale))
-        d = self.dib
-        if not d.ensure(w, h):
-            return False
-        hdc = _user32.GetDC(None)
-        if not hdc:
-            return False
-        if (w, h) == (sw, sh):
-            ok = _gdi32.BitBlt(d.dc, 0, 0, w, h, hdc, 0, 0, SRCCOPY | CAPTUREBLT)
-        else:
-            ok = _gdi32.StretchBlt(d.dc, 0, 0, w, h, hdc, 0, 0, sw, sh, SRCCOPY | CAPTUREBLT)
-        _user32.ReleaseDC(None, hdc)
-        if not ok:
-            return False
-        if self.size != (w, h):                              # первый кадр или смена разрешения
-            self._alloc(w, h)
-        self._process(d.addr, w, h)
-        return True
-
-    def _run(self):
-        fine = False
-        try:
-            if IS_WIN:
-                _winmm.timeBeginPeriod(1)                    # точный сон потока (иначе шаг ~15 мс)
-                fine = True
-            fails, logged = 0, False
-            while not self.stop_ev.is_set():
-                t0 = time.perf_counter()
-                try:
-                    ok = self._grab()
-                except Exception:
-                    ok = False
-                    if not logged:
-                        logged = True
-                        mb_log(traceback.format_exc())
-                if ok:
-                    fails = 0
-                    if not self.ok:
-                        self.ok = True
-                        self._reset()
-                        self.notify()
-                    wait = 1.0 / max(1, self.cfg["mb_fps"]) - (time.perf_counter() - t0)
-                else:
-                    fails += 1
-                    if fails == 3 and self.ok:               # экран заблокирован, смена режима и т. п.
-                        self.ok = False
-                        self.notify()                        # окно очистится и не оставит устаревший кадр
-                    wait = 0.1 if fails < 3 else 0.5         # потерю захвата замечаем быстро, дальше пробуем редко
-                self.stop_ev.wait(max(0.001, wait))
-        finally:
-            with self.use_lock:                              # пока окно рисует кадр, память не освобождаем
-                self.closed = True
-                self.finals = []
-            self.ring, self.tiny, self.mask, self.dif, self.tmp = [], [], None, None, None
-            self.dib.free()
-            if fine:
-                _winmm.timeEndPeriod(1)
-
-    def paint(self, fn):
-        """Вызывает fn(кадр) с последним готовым кадром. Возвращает True, если кадр есть."""
-        with self.use_lock:
-            with self.lock:
-                k = self.latest
-                if self.closed or k < 0 or k >= len(self.finals):
-                    return False
-                self.reading = k
-            try:
-                fn(self.finals[k])
-                return True
-            finally:
-                with self.lock:
-                    self.reading = -1
-
-
-class BlurWindow(QWidget):
-    """Окно на весь экран: прозрачное, пропускает мышь, исключено из захвата. Просто рисует готовый кадр —
-    это тот же вид окна, что у прицела и лупы."""
-
-    def __init__(self, ctl):
-        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool |
-                         Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus)
-        self.ctl = ctl
-        self.setAttribute(Qt.WA_TranslucentBackground, True)
-        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
-        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-        self.setFocusPolicy(Qt.NoFocus)
-
-    def prepare(self):
-        """Создаёт окно и исключает его из захвата — без этого эффект снимал бы сам себя."""
-        hwnd = int(self.winId())
-        native_click_through(hwnd)
-        return native_set_capture_excluded(hwnd, True)
-
-    def place(self):
-        screen = QApplication.primaryScreen()
-        handle = self.windowHandle()
-        if handle is not None and handle.screen() is not screen:
-            handle.setScreen(screen)
-        if self.geometry() != screen.geometry():
-            self.setGeometry(screen.geometry())
-
-    def paintEvent(self, _event):
-        t0 = time.perf_counter()
-        cap = self.ctl.cap
-        ok = cap is not None and cap.ok
-        p = QPainter(self)
-        p.setCompositionMode(QPainter.CompositionMode_Source)
-        drawn = False
-        if ok:
-            p.setRenderHint(QPainter.SmoothPixmapTransform, True)
-            drawn = cap.paint(lambda img: p.drawImage(self.rect(), img))
-        if not drawn:
-            p.fillRect(self.rect(), Qt.transparent)
-        p.end()
-        self.ctl.note_paint(ok, time.perf_counter() - t0)
-
-
-class MotionBlur(QObject):
-    """Связывает настройки, поток эффекта и окно. Параметры читаются на лету — перезапуск не нужен.
-    Эффект работает, только если включён переключатель и интенсивность больше нуля; иначе захвата нет вообще."""
-    frame_posted = pyqtSignal()
-
-    def __init__(self, cfg):
-        super().__init__()
-        self.cfg, self.others = cfg, ()
-        self.cap = self.win = None
-        self.stopping = []                                   # остановленные потоки: дожидаемся только при выходе
-        self.state, self.failed = "off", False
-        self.fps = self.ms = 0.0
-        self._t_paint = 0.0
-        self.frame_posted.connect(self._on_frame, Qt.QueuedConnection)
-        cfg.changed.connect(self.sync)
-
-    def sync(self):
-        enabled = bool(self.cfg["mb_enabled"])
-        if enabled and self.cfg["mb_intensity"] > 0:
-            if self.cap is None and not self.failed:
-                self.start()
-            return
-        self.failed = False                                  # после ошибки следующее включение пробует заново
-        if self.cap is not None or self.state != "off":
-            self.stop("paused" if enabled else "off")
-        elif enabled:
-            self.state = "paused"
-
-    def start(self):
-        if not IS_WIN:
-            return self._fail("unsupported")
-        try:
-            if self.win is None:
-                self.win = BlurWindow(self)
-            if not self.win.prepare():                       # без исключения из захвата запускать нельзя
-                return self._fail("unsupported")
-            self.win.place()
-            self.win.show()
-            for o in self.others:                            # прицел и лупа остаются над размытием
-                if o.isVisible():
-                    native_topmost(int(o.winId()))
-            self.state, self.fps, self.ms, self._t_paint = "starting", 0.0, 0.0, 0.0
-            self.cap = BlurWorker(self.cfg, self.frame_posted.emit)
-            self.cap.start()
-        except Exception:
-            mb_log(traceback.format_exc())
-            self.stop("off")
-            self._fail("error")
-
-    def _fail(self, state):
-        self.failed, self.state = True, state
-
-    def stop(self, state="off"):
-        cap, self.cap = self.cap, None
-        if cap is not None:
-            cap.stop()                                       # без ожидания: поток сам освободит память и завершится
-            self.stopping = [c for c in self.stopping if c.alive()] + [cap]
-        if self.win is not None:
-            self.win.hide()
-        self.state, self.fps, self.ms = state, 0.0, 0.0
-
-    def shutdown(self):
-        self.stop("off")
-        for c in self.stopping:
-            c.join(1.0)
-        if self.win is not None:
-            self.win.close()
-            self.win = None
-
-    def status(self):
-        return self.state, self.cfg["mb_intensity"] / 100.0, self.fps, self.ms
-
-    def _on_frame(self):
-        cap, w = self.cap, self.win
-        if cap is None or w is None:
-            return
-        with cap.lock:
-            cap.posted = False                               # сначала сбрасываем флаг, потом рисуем
-        w.place()
-        w.update()
-
-    def note_paint(self, ok, cost):
-        """Вызывается окном после каждой отрисовки: статус и счётчики для страницы Motion Blur."""
-        now = time.perf_counter()
-        if self.cap is None:
-            return
-        if not ok:
-            self.state = "error"
-            self.fps = self.ms = 0.0
-        else:
-            self.state = "running"
-            self.ms += (cost * 1000.0 - self.ms) * 0.1
-            if self._t_paint:
-                self.fps += (1.0 / max(1e-3, now - self._t_paint) - self.fps) * 0.1
-        self._t_paint = now
-
-
-class BlurPreview:
-    """Предпросмотр на тестовой картинке: те же веса кадров и та же интенсивность, что и у настоящего эффекта."""
-    W, H, PERIOD, PITCH, SCALE = 244, 104, 4.0, 36, 244 / 1920.0     # картинка = экран шириной 1920 px
-
-    def __init__(self):
-        self.t = self.pan = 0.0
-        self.trail = [0.0] * MB_FRAMES                       # положения полос в последних кадрах, новый первым
-        self.out = QImage(self.W, self.H, QImage.Format_RGB32)
-        self.out.fill(0)
-
-    @staticmethod
-    def speed_at(t):
-        """Резкий поворот, пауза, медленный поворот, пауза (экранных пикселей в секунду)."""
-        if t < 0.55:
-            return 6000.0 * math.sin(math.pi * t / 0.55) ** 2
-        if 1.9 <= t < 2.7:
-            return 500.0 * math.sin(math.pi * (t - 1.9) / 0.8) ** 2
-        return 0.0
-
-    def _draw_scene(self, p, pan):
-        p.fillRect(0, 0, self.W, self.H, T["bg_mid"])
-        stripe = fade(T["text"], 0.55)
-        for i in range(-1, self.W // self.PITCH + 2):
-            p.fillRect(QRectF(i * self.PITCH - pan, 0, 8, self.H), stripe)
-        p.setPen(Qt.NoPen)
-        p.setBrush(T["accent"])
-        p.drawEllipse(QPointF(self.W / 2, self.H / 2), 15, 15)
-
-    def advance(self, dt, c):
-        dt = max(1e-3, min(dt, 0.05))
-        self.t = (self.t + dt) % self.PERIOD
-        self.pan = (self.pan + self.speed_at(self.t) * self.SCALE * dt) % (self.PITCH * 1000.0)
-        self.trail = [self.pan] + self.trail[:-1]
-        w = mb_weights(c["mb_intensity"], 60)
-        p = QPainter(self.out)
-        p.setRenderHint(QPainter.Antialiasing)
-        acc = 0.0
-        for i, pan in enumerate(self.trail):                 # среднее кадров: каждый следующий — с долей w[i] от суммы
-            if w[i] <= 0.0:
-                break
-            acc += w[i]
-            p.setOpacity(w[i] / acc)
-            self._draw_scene(p, pan % self.PITCH)
-        p.end()
-
-
-# ───────────────────────────── Пипетка ─────────────────────────────
 class ScreenPicker(QWidget):
     """Снимок экрана на весь экран, клик — выбор цвета, Esc — отмена."""
     picked = pyqtSignal(str)
@@ -3444,15 +2978,6 @@ def draw_move_icon(p, cx, cy, col):
         p.drawLine(tip, QPointF(cx + dx * 4.2 + dy * 2.4, cy + dy * 4.2 - dx * 2.4))
 
 
-def icon_blur(p, cx, cy, col):
-    """Круг со шлейфом — движущийся объект и след размытия."""
-    fill_path(p, circle_path(cx + 4.4, cy, 4.6), col)
-    for dy, x0, w, a in ((-4.4, -8.6, 7.4, 0.5), (0.0, -9.8, 8.8, 0.8), (4.4, -8.6, 7.4, 0.5)):
-        streak = QPainterPath()
-        streak.addRoundedRect(QRectF(cx + x0, cy + dy - 0.9, w, 1.8), 0.9, 0.9)
-        fill_path(p, streak, fade(col, a))
-
-
 def icon_display(p, cx, cy, col):
     """Круг, залитый наполовину, — яркость и контраст."""
     r = 6.6
@@ -3532,6 +3057,163 @@ def draw_app_icon(p, x, y, size):
     p.restore()
 
 
+class ToastWindow(QWidget):
+    """Уведомление «Macro ON / OFF» поверх всех окон (как у Discord): таблетка с иконкой, режимом и клавишей.
+    Не забирает фокус у игры, выезжает слева; тянется мышью — позиция запоминается; ПКМ — закрыть.
+    Размер задаётся ползунком Size на вкладке Macro."""
+    CW, CH, M = 208.0, 36.0, 8.0                # карточка и поле под тень (в единицах дизайна; масштабируются)
+
+    def __init__(self, cfg):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.WindowDoesNotAcceptFocus)
+        self.cfg, self.macro = cfg, None
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setCursor(Qt.OpenHandCursor)
+        self._kind, self._title, self._sub = "on", "", ""
+        self._last, self._hiding, self._off, self._k = False, False, None, 0.0
+        self._apply_scale()
+        cfg.changed.connect(self._apply_scale)
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self._begin_hide)
+        self._pos_anim = QPropertyAnimation(self, b"pos", self)
+        self._op_anim = QPropertyAnimation(self, b"windowOpacity", self)
+        self._op_anim.finished.connect(self._anim_done)
+
+    def _set_through(self, through):
+        """Обычное уведомление прозрачно для мыши (наведение и клики идут в игру); перетаскивается только в режиме Move / test."""
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, through)
+        if self.isVisible():
+            native_set_click_through(int(self.winId()), through)
+
+    def _apply_scale(self):
+        k = self.cfg["toast_scale"] / 100.0
+        if abs(k - self._k) > 1e-6:
+            self._k = k
+            self.setFixedSize(int(round((self.CW + 2 * self.M) * k)), int(round((self.CH + 2 * self.M) * k)))
+            self.update()
+
+    # ── показ ──
+    def _home(self):
+        x, y = self.cfg["toast_x"], self.cfg["toast_y"]
+        if x != ZOOM_AUTO and y != ZOOM_AUTO and any(g.contains(x + 40, y + 20) for g in
+                                                      (s.geometry() for s in QApplication.screens())):
+            return QPoint(x, y)
+        geo = QApplication.primaryScreen().availableGeometry()
+        return QPoint(geo.left() + 12, geo.top() + 62)
+
+    def _present(self, kind, title, sub, hold):
+        self._kind, self._title, self._sub = kind, title, sub
+        self._hide_timer.stop()
+        self._hiding = False
+        if self._off is not None or (self.isVisible() and self._op_anim.state() == QPropertyAnimation.Stopped):
+            self.update()                                     # уже на экране (или его двигают) — только обновляем текст
+        else:
+            home = self._home()
+            self._pos_anim.stop()
+            self._op_anim.stop()
+            if not self.isVisible():
+                self.move(home + QPoint(int(-40 * self._k), 0))
+                self.setWindowOpacity(0.0)
+                self.show()
+            self._slide(self.pos(), home, self.windowOpacity(), 1.0, 260, QEasingCurve.OutCubic)
+        self._set_through(kind != "preview")
+        self.update()
+        self._hide_timer.start(hold)
+
+    def _slide(self, p0, p1, o0, o1, ms, curve):
+        for anim, a, b in ((self._pos_anim, p0, p1), (self._op_anim, o0, o1)):
+            anim.stop()
+            anim.setDuration(ms)
+            anim.setEasingCurve(curve)
+            anim.setStartValue(a)
+            anim.setEndValue(b)
+            anim.start()
+
+    def _begin_hide(self):
+        if not self.isVisible() or self._off is not None:
+            return
+        self._hiding = True
+        self._slide(self.pos(), self.pos() + QPoint(int(-30 * self._k), 0), self.windowOpacity(), 0.0, 220, QEasingCurve.InCubic)
+
+    def _anim_done(self):
+        if self._hiding:
+            self._hiding = False
+            self.hide()
+
+    def notify(self, enabled):
+        if not IS_WIN or not self.cfg["toast_enabled"]:
+            return
+        self._present("on" if enabled else "off", "Macro on" if enabled else "Macro off",
+                      MACRO_NAMES[self.cfg["macro_mode"]], 2400 if enabled else 2000)
+
+    def preview(self):
+        self._present("preview", "Drag to move", "right-click to close", 9000)
+
+    @pyqtSlot()
+    def on_macro_state(self):
+        on = bool(self.macro and self.macro.enabled)
+        if on != self._last:                                 # сигнал приходит и при смене «Ready/Running» — их пропускаем
+            self._last = on
+            self.notify(on)
+
+    # ── окно ──
+    def showEvent(self, e):
+        super().showEvent(e)
+        native_topmost(int(self.winId()))
+        self._set_through(self._kind != "preview")
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.RightButton:
+            self._hide_timer.stop()
+            self._begin_hide()
+        elif e.button() == Qt.LeftButton:
+            self._pos_anim.stop()
+            self._op_anim.stop()
+            self._hiding = False
+            self.setWindowOpacity(1.0)
+            self._hide_timer.stop()
+            self._off = e.globalPos() - self.pos()
+            self.setCursor(Qt.ClosedHandCursor)
+
+    def mouseMoveEvent(self, e):
+        if self._off is not None:
+            self.move(e.globalPos() - self._off)
+
+    def mouseReleaseEvent(self, e):
+        if self._off is not None and e.button() == Qt.LeftButton:
+            self._off = None
+            self.setCursor(Qt.OpenHandCursor)
+            self.cfg.set_many(toast_x=self.x(), toast_y=self.y())
+            self._hide_timer.start(2500)
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.scale(self._k, self._k)
+        card = QRectF(self.M, self.M, self.CW, self.CH)
+        for i in (3, 2, 1):                                    # едва заметная тень
+            rr(p, card.adjusted(-i, -i + 1, i, i + 1), 9 + i, rgba(0, 0, 0, 12))
+        rr(p, card, 9, fade(T["dialog"], 0.96), fade(T["text"], 0.13), 0.8)
+        dot = {"on": QColor("#3ddc84"), "off": fade(T["text"], 0.40)}.get(self._kind, T["accent"])
+        cy = card.center().y()
+        p.setPen(Qt.NoPen)
+        p.setBrush(dot)
+        p.drawEllipse(QPointF(card.x() + 15, cy), 3.5, 3.5)
+        x0, w = card.x() + 28, card.width() - 40
+        p.setFont(ui_font(12, 57))
+        fm = QFontMetricsF(p.font())
+        tw_ = fm.horizontalAdvance(self._title)
+        p.setPen(T["text"])
+        p.drawText(QRectF(x0, card.y(), w, card.height()), int(Qt.AlignLeft | Qt.AlignVCenter), self._title)
+        p.setFont(ui_font(10, 50))
+        p.setPen(T["muted"])
+        sub_w = max(10.0, w - tw_ - 10)
+        p.drawText(QRectF(x0 + tw_ + 10, card.y(), sub_w, card.height()), int(Qt.AlignRight | Qt.AlignVCenter),
+                   QFontMetricsF(p.font()).elidedText(self._sub, Qt.ElideRight, sub_w))
+
+
 class HexEdit(QLineEdit):
     """Живое поле ввода HEX. Показывается только во время редактирования, в остальное время
     текст рисует сама страница — поэтому он анимируется вместе со всем остальным."""
@@ -3576,14 +3258,14 @@ class HexEdit(QLineEdit):
 # ───────────────────────────── Главное окно ─────────────────────────────
 EDIT_KEYS = ("color", "custom_accent", "custom_bg", "custom_text")
 TOGGLE_KEYS = {"tog:overlay": "visible", "tog:dot": "center_dot", "tog:outline": "outline",
-               "tog:zoom": "zoom_enabled", "tog:zsmooth": "zoom_smooth", "tog:mb": "mb_enabled", "tog:upd": "auto_update", "tog:mrep": "macro_repeat"}
-NAV = (("Overview", icon_home), ("Crosshair", icon_target), ("Zoom", icon_zoom), ("Motion Blur", icon_blur),
+               "tog:zoom": "zoom_enabled", "tog:zsmooth": "zoom_smooth", "tog:upd": "auto_update", "tog:mrep": "macro_repeat",
+               "tog:toast": "toast_enabled"}
+NAV = (("Overview", icon_home), ("Crosshair", icon_target), ("Zoom", icon_zoom), 
        ("Display", icon_display), ("Macro", icon_macro), ("Profiles", icon_gamepad), ("Customize", icon_palette), ("More", icon_gear))
-NAV_Y = (42, 68, 94, 120, 146, 172, 198, 224, 250)
-MB_PAGE = 3
+NAV_Y = (44, 73, 102, 131, 160, 189, 218, 247)
 CROSS_PAGE = 1
-DISPLAY_PAGE = 4
-MACRO_PAGE = 5
+DISPLAY_PAGE = 3
+MACRO_PAGE = 4
 MAX_SCROLL = 270.0                    # на сколько прокручивается вкладка Crosshair вниз
 DISPLAY_SCROLL = 62.0                 # ... и вкладка Display
 SCROLL_MAX = {CROSS_PAGE: MAX_SCROLL, DISPLAY_PAGE: DISPLAY_SCROLL}
@@ -3598,7 +3280,6 @@ GX0, GY0, GCELL = 78.0, 418.0, 5.6    # сетка рисования своег
 PAGE_INFO = (("Overview", "Everything about your crosshair at a glance"),
              ("Crosshair", "Style, color, size and effects of the overlay"),
              ("Zoom", "Magnify the center of the screen in a movable window"),
-             ("Motion Blur", "Blends recent frames where the image moves"),
              ("Display", "Scenes are starting points; sliders work in any game"),
              ("Macro", "Edit macros with millisecond timing"),
              ("Profiles", "Save crosshairs and switch between them"),
@@ -3906,18 +3587,14 @@ class MainWindow(QWidget):
         self.editing, self._pill_rects = None, {}
         self.upd_info, self.upd_text, self.upd_busy, self.upd_worker = None, "Not checked yet", False, None
         self.zoom = None
-        self.blur = None
         self.display = None
         self.macro = None
+        self.toast = None
+        self._lib_pm, self._lib_key = None, None             # кэш значков библиотеки
         self._scr = {}                                       # запомненная прокрутка вкладок
         self.draw_sym, self._paint_val = True, True
         self._snap, self._zoom_pm, self._zoom_hits, self._zoom_sl, self._zoom_sc = False, None, [], {}, 0.0
         self._sc, self.scroll_t = 0.0, 0.0                 # прокрутка вкладки Crosshair: применённая / целевая
-        self.mb_prev, self._mb_last = BlurPreview(), 0.0
-        self.mb_timer = QTimer(self)                         # крутится только на странице Motion Blur
-        self.mb_timer.setTimerType(Qt.PreciseTimer)
-        self.mb_timer.setInterval(16)
-        self.mb_timer.timeout.connect(self._mb_tick)
         self._sig = tuple(cfg[k] for k in THEME_KEYS)
         apply_theme(cfg)
         self.setWindowIcon(make_tray_icon())
@@ -3962,10 +3639,8 @@ class MainWindow(QWidget):
         c = self.cfg
         d = {"tog:overlay": c["visible"], "tog:dot": c["center_dot"], "tog:outline": c["outline"],
              "tog:auto": c["autostart"], "tog:zoom": c["zoom_enabled"], "tog:zsmooth": c["zoom_smooth"],
-             "tog:mb": c["mb_enabled"], "tog:sym": self.draw_sym, "tog:upd": c["auto_update"], "tog:mrep": c["macro_repeat"],
+             "tog:sym": self.draw_sym, "tog:upd": c["auto_update"], "tog:mrep": c["macro_repeat"], "tog:toast": c["toast_enabled"],
              "dp:cmp": bool(self.display and self.display.bypass)}
-        for r in MB_RATES:
-            d[f"mr:{r}"] = c["mb_fps"] == r
         for m in MACRO_MODES:
             d[f"mac:mode:{m}"] = c["macro_mode"] == m
         for shape in SHAPES:
@@ -4001,10 +3676,6 @@ class MainWindow(QWidget):
         c = self.cfg
         sig = tuple(c[k] for k in THEME_KEYS)
         if sig != self._sig:
-            if sig[0] != self._sig[0] and self.isVisible():     # плавная смена темы (кроссфейд)
-                self._fade_pm = self.grab()
-                self.anims["fade"] = [1.0, 0.0]
-                self.timer.start()
             self._sig = sig
             self._zoom_pm = None
             apply_theme(c)
@@ -4077,7 +3748,6 @@ class MainWindow(QWidget):
         self.page = i
         self.scroll_t = self._scr.get(i, 0.0)
         self.anims["scroll"] = [self.scroll_t, self.scroll_t, SLOW["scroll"]]
-        self._mb_sync_timer()
         self.go("navpos", float(i))
         self.replay_page_anim()
         self.page_changed.emit()
@@ -4337,6 +4007,22 @@ class MainWindow(QWidget):
         style_glyph(p, shape, rect.center().x(), rect.center().y(), mixc(T["text"], T["on_accent"], k))
 
     def crosshair_preview(self, p, cx, cy):
+        """Контуры прицела считаются долго, поэтому картинка пересчитывается только при изменении вида."""
+        c = self.cfg
+        f = self.s * self.devicePixelRatioF()
+        key = (f, self.v("psize", c["size"]), self.v("pthick", c["thickness"]), repr([c[k] for k in CROSS_KEYS]))
+        if key != getattr(self, "_prev_key", None):
+            pm = QPixmap(int(math.ceil(170 * f)), int(math.ceil(170 * f)))
+            pm.fill(Qt.transparent)
+            q = QPainter(pm)
+            q.setRenderHint(QPainter.Antialiasing)
+            q.scale(f, f)
+            self._draw_preview(q, 85.0, 85.0)
+            q.end()
+            self._prev_pm, self._prev_key = pm, key
+        p.drawPixmap(QRectF(cx - 85, cy - 85, 170, 170), self._prev_pm, QRectF(self._prev_pm.rect()))
+
+    def _draw_preview(self, p, cx, cy):
         pc = dict(self.cfg.data)
         pc["size"] = self.v("psize", pc["size"]) * 1.6
         pc["thickness"] = max(0.5, self.v("pthick", pc["thickness"]) * 0.65)
@@ -4473,18 +4159,18 @@ class MainWindow(QWidget):
         self.sect(p, 1.5)
         self.card(p, LEFT, "Style", "5 styles")
         for i, shape in enumerate(STYLE_SHAPES):
-            self.style_button(p, shape, QRectF(78 + 55 * i, 100, 51, 20))
+            self.style_button(p, shape, QRectF(78 + 55.2 * i, 100, 51.2, 20))
         self.sect(p, 2.5)
         self.label(p, 78, 138, "Color")
-        self.color_pill(p, 150, 138, c["color"], "color", 84)
+        self.color_pill(p, 140, 138, c["color"], "color", 84)
         self.label(p, 78, 156, "Size")
-        self.slider(p, "size", 130, 322, 156, c["size"], *RANGES["size"], lambda v: c.set("size", v))
+        self.slider(p, "size", 140, 314, 156, c["size"], *RANGES["size"], lambda v: c.set("size", v))
         self.label(p, 78, 172, "Thickness")
-        self.slider(p, "thickness", 130, 322, 172, c["thickness"], *RANGES["thickness"], lambda v: c.set("thickness", v))
+        self.slider(p, "thickness", 140, 314, 172, c["thickness"], *RANGES["thickness"], lambda v: c.set("thickness", v))
         self.label(p, 78, 188, "Opacity")
-        self.slider(p, "opacity", 130, 322, 188, c["opacity"], *RANGES["opacity"], lambda v: c.set("opacity", v), f"{c['opacity']}%")
+        self.slider(p, "opacity", 140, 314, 188, c["opacity"], *RANGES["opacity"], lambda v: c.set("opacity", v), f"{c['opacity']}%")
         self.label(p, 78, 204, "Center gap")
-        self.slider(p, "gap", 130, 322, 204, c["gap"], *RANGES["gap"], lambda v: c.set("gap", v))
+        self.slider(p, "gap", 140, 314, 204, c["gap"], *RANGES["gap"], lambda v: c.set("gap", v))
         self.sect(p, 3.0)
         self.card(p, RIGHT, "Live preview")
         box = QRectF(376, 100, 122, 58)
@@ -4496,17 +4182,51 @@ class MainWindow(QWidget):
         self.sect(p, 3.8)
         self.card(p, BOTTOM)
         self.label(p, 78, 259, "Hotkey")
-        self.hotkey_pill(p, "hotkey", 130, 250, c["hotkey"])
-        self.txt(p, 236, 246, 160, 26, "Press it in any game to show or hide the crosshair.", 5.9, T["muted"], 50,
+        self.hotkey_pill(p, "hotkey", 140, 250, c["hotkey"])
+        self.txt(p, 246, 246, 148, 26, "Press it in any game to show or hide the crosshair.", 5.9, T["muted"], 50,
                  int(Qt.AlignLeft) | int(Qt.AlignVCenter) | int(Qt.TextWordWrap))
-        self.button(p, "reset:fx", QRectF(404, 250, 96, 18), "Reset crosshair")
+        self.button(p, "reset:fx", QRectF(402, 250, 96, 18), "Reset crosshair")
         if self.hk_err:
-            self.txt(p, 130, 268, 270, 9, self.hk_err, 5.8, T["danger"], 57)
+            self.txt(p, 140, 268, 270, 9, self.hk_err, 5.8, T["danger"], 57)
         self.crosshair_extra(p)
+
+    def _library_icons(self):
+        """Значки библиотеки одной готовой картинкой: обводка прицелов дорогая, пересчёт только при изменении вида."""
+        c = self.cfg
+        f = self.s * self.devicePixelRatioF()
+        active = tuple(all(c[k] == v for k, v in prm.items()) for _n, prm in LIBRARY)
+        key = (f, active, repr([c[k] for k in CROSS_KEYS if k != "cells"]), T["text"].rgba(), T["muted"].rgba())
+        if key != self._lib_key:
+            items = []
+            for _name, prm in LIBRARY:
+                pc = {k: c[k] for k in CROSS_KEYS}
+                pc.update(prm)
+                items.append(pc)
+            pm = QPixmap(int(math.ceil(LIB_CARD.width() * f)), int(math.ceil(LIB_CARD.height() * f)))
+            pm.fill(Qt.transparent)
+            q = QPainter(pm)
+            q.setRenderHint(QPainter.Antialiasing)
+            q.scale(f, f)
+            q.translate(-LIB_CARD.x(), -LIB_CARD.y())
+            for i, pc in enumerate(items):
+                x, y = 78 + 71.2 * (i % 6), 306 + 43 * (i // 6)
+                pc["size"], pc["gap"] = pc["size"] * 0.7, pc["gap"] * 0.7
+                if pc["shape"] == "custom":
+                    pc["size"], pc["gap"] = 16, 0
+                pc["thickness"] = max(0.5, pc["thickness"] * 0.7)
+                pc["cell_px"] = min(pc["cell_px"] * 0.9, 1.8)
+                paint_crosshair(q, build_path(pc, x + 32, y + 14, 1e6), c, 0.6)
+                self.txt(q, x, y + 26, 64, 11, LIBRARY[i][0], 5.7, T["text"] if active[i] else T["muted"], 57, Qt.AlignCenter)
+            q.end()
+            self._lib_pm, self._lib_key = pm, key
+        return self._lib_pm
 
     def crosshair_extra(self, p):
         """Нижняя часть вкладки Crosshair (доступна прокруткой): библиотека прицелов и рисование своего."""
         c = self.cfg
+        bottom = WIN.bottom()                                  # что ниже окна — не рисуем (экономит FPS)
+        if LIB_CARD.top() - self._sc > bottom:
+            return
         self.sect(p, 4.0)
         self.card(p, LIB_CARD, "Library", f"{len(LIBRARY)} crosshairs")
         for i, (name, prm) in enumerate(LIBRARY):
@@ -4517,15 +4237,9 @@ class MainWindow(QWidget):
             h, on = self.hov(hid), all(c[k] == v for k, v in prm.items())
             rr(p, rect, 4, fade(T["text"], 0.08 * h + (0.10 if on else 0)), T["accent"] if on else fade(T["text"], 0.3),
                0.9 if on else 0.7)
-            pc = dict(c.data)
-            pc.update(prm)
-            pc["size"], pc["gap"] = pc["size"] * 0.7, pc["gap"] * 0.7
-            if pc["shape"] == "custom":
-                pc["size"], pc["gap"] = 16, 0
-            pc["thickness"] = max(0.5, pc["thickness"] * 0.7)
-            pc["cell_px"] = min(pc["cell_px"] * 0.9, 1.8)
-            paint_crosshair(p, build_path(pc, x + 32, y + 14, 1e6), c, 0.6)
-            self.txt(p, x, y + 26, 64, 11, name, 5.7, T["text"] if on else T["muted"], 57, Qt.AlignCenter)
+        p.drawPixmap(LIB_CARD, self._library_icons(), QRectF(self._lib_pm.rect()))
+        if DRAW_CARD.top() - self._sc > bottom:
+            return
         self.sect(p, 4.5)
         self.card(p, DRAW_CARD, "Draw your own")
         side = GRID * GCELL
@@ -4751,14 +4465,22 @@ class MainWindow(QWidget):
                   None if self.hk_err else "set to your Fortnite edit key · Auto Confirm Edits: Edit")
         if self.hk_err:
             self.txt(p, 78, 167, 420, 12, self.hk_err, 5.8, T["danger"], 57, Qt.AlignVCenter | Qt.AlignRight)
+        # сетка: подписи слева, элементы с x=140 (правая колонка — с 352), всё заканчивается на x=498
         self.label(p, 78, 191, "Edit key", 6.6)
-        self.hotkey_pill(p, "macro_key1", 124, 182, c["macro_key1"])
-        self.toggle_row_at(p, 78, 208, "Hold repeat", "tog:mrep", 180)
+        self.hotkey_pill(p, "macro_key1", 140, 182, c["macro_key1"])
+        self.toggle_row_at(p, 78, 212, "Hold repeat", "tog:mrep", 166)
+        rr(p, QRectF(268, 183, 0.7, 37), 0.35, T["card_border"])                  # между колонками
+        self.toggle_row_at(p, 290, 191, "Notification", "tog:toast", 378)         # всплывашка при вкл / выкл макроса
+        self.button(p, "toast:move", QRectF(404, 182, 94, 18), "Move / test", 0.0, 5.8)
+        self.label(p, 290, 212, "Size", 6.6)
+        self.slider(p, "tsz", 352, 462, 212, c["toast_scale"], *RANGES["toast_scale"],
+                    lambda v: (c.set("toast_scale", v), self.toast and self.toast.preview()), f"{c['toast_scale']}%", mark=100)
         self.sect(p, 3.5)
-        for cy, name, hid, key_ in ((229, "Edit speed", "mdl", "macro_delay"), (248, "Click hold", "mhd", "macro_hold"),
-                                    (267, "Drag start", "mdr", "macro_drag")):
+        rr(p, QRectF(78, 226, 420, 0.7), 0.35, T["card_border"])                  # переключатели / тайминги
+        for cy, name, hid, key_ in ((239, "Edit speed", "mdl", "macro_delay"), (254, "Click hold", "mhd", "macro_hold"),
+                                    (269, "Drag start", "mdr", "macro_drag")):
             self.label(p, 78, cy, name, 6.6)
-            self.slider(p, hid, 150, 430, cy, c[key_], *RANGES[key_], lambda v, k=key_: c.set(k, v),
+            self.slider(p, hid, 140, 462, cy, c[key_], *RANGES[key_], lambda v, k=key_: c.set(k, v),
                         f"{c[key_]} ms", mark=DEFAULTS[key_])
 
     def page_zoom(self, p):
@@ -4767,12 +4489,12 @@ class MainWindow(QWidget):
         self.sect(p, 1.5)
         self.card(p, LEFT, "Zoom level", "2× · 4× · 8× · 16×")
         for i, lvl in enumerate(ZOOM_LEVELS):
-            self.button(p, f"zl:{lvl}", QRectF(78 + 69 * i, 100, 63, 24), f"{lvl}×", self.v(f"zl:{lvl}"), 7.6)
+            self.button(p, f"zl:{lvl}", QRectF(78 + 69.5 * i, 100, 63.5, 24), f"{lvl}×", self.v(f"zl:{lvl}"), 7.6)
         self.toggle_row(p, 146, "Smooth image", "tog:zsmooth")
         self.sect(p, 2.5)
-        self.button(p, "zoom:toggle", QRectF(78, 164, 130, 20), "Show / hide window")
-        self.button(p, "zoom:reset", QRectF(214, 164, 100, 20), "Reset position")
-        self.txt(p, 78, 192, 274, 36, "Drag the window to move it, pull its edges to resize, use the mouse wheel to change the zoom.",
+        self.button(p, "zoom:toggle", QRectF(78, 164, 133, 20), "Show / hide window")
+        self.button(p, "zoom:reset", QRectF(217, 164, 133, 20), "Reset position")
+        self.txt(p, 78, 192, 272, 36, "Drag the window to move it, pull its edges to resize, use the mouse wheel to change the zoom.",
                  5.9, T["muted"], 50, int(Qt.AlignLeft) | int(Qt.AlignTop) | int(Qt.TextWordWrap))
         self.sect(p, 3.0)
         self.card(p, RIGHT, "Magnifier")
@@ -4786,99 +4508,15 @@ class MainWindow(QWidget):
         self.sect(p, 3.8)
         self.card(p, BOTTOM)
         self.label(p, 78, 259, "Hotkey")
-        self.hotkey_pill(p, "zoom_hotkey", 130, 250, c["zoom_hotkey"])
-        self.txt(p, 236, 246, 260, 26, "Shows the center of the screen enlarged. Needs Windows 10 2004 or newer to hide itself from the capture.",
+        self.hotkey_pill(p, "zoom_hotkey", 140, 250, c["zoom_hotkey"])
+        self.txt(p, 246, 246, 252, 26, "Shows the center of the screen enlarged. Needs Windows 10 2004 or newer to hide itself from the capture.",
                  5.9, T["muted"], 50, int(Qt.AlignLeft) | int(Qt.AlignVCenter) | int(Qt.TextWordWrap))
         if self.hk_err:
-            self.txt(p, 130, 268, 270, 9, self.hk_err, 5.8, T["danger"], 57)
+            self.txt(p, 140, 268, 270, 9, self.hk_err, 5.8, T["danger"], 57)
 
-    # ── Motion Blur ──
-    def showEvent(self, e):
-        super().showEvent(e)
-        self._mb_sync_timer()
-
-    def hideEvent(self, e):
-        super().hideEvent(e)
-        self._mb_sync_timer()
-
-    def _mb_sync_timer(self):
-        on = self.page == MB_PAGE and self.isVisible() and not self.isMinimized()
-        if on and not self.mb_timer.isActive():
-            self._mb_last = time.perf_counter()
-            self.mb_prev.advance(0.016, self.cfg)          # первый кадр предпросмотра готов сразу
-            self.mb_timer.start()
-        elif not on and self.mb_timer.isActive():
-            self.mb_timer.stop()
-
-    def _mb_tick(self):
-        now = time.perf_counter()
-        self.mb_prev.advance(now - self._mb_last, self.cfg)
-        self._mb_last = now
+    @pyqtSlot()
+    def macro_changed(self):                                 # сигнал из потока макроса — слот, чтобы вызов шёл в главном потоке
         self.update()
-
-    @staticmethod
-    def mb_status_text(state, strength):
-        if state == "running":
-            return "Active", QColor("#3ddc84")
-        if state == "paused":
-            return "Paused · intensity 0", T["muted"]
-        if state == "starting":
-            return "Starting…", QColor("#3ddc84")
-        if state == "unsupported":
-            return "Not supported here", T["danger"]
-        if state == "error":
-            return "Capture unavailable", T["danger"]
-        return "Off", T["muted"]
-
-    def page_motion_blur(self, p):
-        c = self.cfg
-        state, strength, fps, ms = self.blur.status() if self.blur else ("off", 0.0, 0.0, 0.0)
-        self.sect(p, 1.5)
-        self.card(p, LEFT, "Motion blur", "frame blending · only where the image moves")
-        self.toggle_row(p, 106, "Enabled", "tog:mb")
-        self.sect(p, 2.0)
-        self.label(p, 78, 128, "Intensity")
-        self.slider(p, "mbi", 130, 322, 128, c["mb_intensity"], *RANGES["mb_intensity"],
-                    lambda v: c.set("mb_intensity", v), f"{c['mb_intensity']}%")
-        self.label(p, 78, 148, "Reaction")
-        self.slider(p, "mbs", 130, 322, 148, c["mb_sensitivity"], *RANGES["mb_sensitivity"],
-                    lambda v: c.set("mb_sensitivity", v), f"{c['mb_sensitivity']}%")
-        self.label(p, 78, 168, "Smoothness")
-        self.slider(p, "mbf", 130, 322, 168, c["mb_fade"], *RANGES["mb_fade"],
-                    lambda v: c.set("mb_fade", v), f"{c['mb_fade']}%")
-        self.sect(p, 2.6)
-        self.label(p, 78, 199, "Update rate")
-        for i, r in enumerate(MB_RATES):
-            self.button(p, f"mr:{r}", QRectF(138 + 37 * i, 190, 34, 18), f"{r} Hz", self.v(f"mr:{r}"), 6.2)
-        self.sect(p, 3.0)
-        self.card(p, RIGHT, "Live preview")
-        box = QRectF(376, 100, 122, 52)
-        clip = QPainterPath()
-        clip.addRoundedRect(box, 4, 4)
-        p.save()
-        p.setClipPath(clip)
-        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
-        p.drawImage(box, self.mb_prev.out)
-        p.restore()
-        rr(p, box, 4, None, fade(T["text"], 0.5), 0.8)
-        text, col = self.mb_status_text(state, strength)
-        p.setPen(Qt.NoPen)
-        p.setBrush(col)
-        p.drawEllipse(QPointF(380.5, 169), 3.0, 3.0)
-        self.txt(p, 388, 163, 112, 12, text, 6.8, T["text"], 63)
-        if state == "running":
-            self.txt(p, 376, 175, 122, 10, f"{fps:.0f} fps · {ms:.1f} ms per frame", 5.6, T["muted"], 50)
-        self.txt(p, 376, 190, 124, 36, "The preview shows your settings on a test pattern.", 5.9, T["muted"], 50,
-                 int(Qt.AlignLeft) | int(Qt.AlignTop) | int(Qt.TextWordWrap))
-        self.sect(p, 3.8)
-        self.card(p, BOTTOM)
-        if state == "unsupported":
-            note, ncol = "Windows 10 2004 or newer is required: the effect must hide its own window from the capture.", T["danger"]
-        else:
-            note, ncol = ("Blends the last few screen frames, only where the image changes; the rest stays untouched. "
-                          "Nothing is injected into the game. Use Windowed Fullscreen. Moving areas are ~1–2 frames behind. "
-                          "Intensity 0 or switching off stops screen capture completely.", T["muted"])
-        self.txt(p, 78, 244, 424, 30, note, 5.9, ncol, 50, int(Qt.AlignLeft) | int(Qt.AlignVCenter) | int(Qt.TextWordWrap))
 
     def page_profiles(self, p):
         c = self.cfg
@@ -4892,20 +4530,20 @@ class MainWindow(QWidget):
         for i, pr in enumerate(profs):
             self.sect(p, 1.8 + min(i, 5) * 0.35)
             y = 103 + 21 * i                                     # ниже заголовка карточки (он занимает y 85–97)
-            rect = QRectF(76, y, 276, 19)
+            rect = QRectF(78, y, 272, 19)
             hid = f"pf:apply:{i}"
-            self.reg(hid, 76, y, 276, 19)
+            self.reg(hid, 78, y, 272, 19)
             h, on = self.hov(hid), i == active
             rr(p, rect, 3.5, fade(T["text"], 0.08 * h + (0.10 if on else 0)), T["accent"] if on else fade(T["text"], 0.3), 0.9 if on else 0.7)
             p.setPen(QPen(T["swatch_border"], 0.7))
             p.setBrush(QColor(pr["color"]))
-            p.drawEllipse(QPointF(86, y + 9.5), 3.4, 3.4)
-            self.txt(p, 95, y, 100, 19, pr["name"], 6.9, T["text"], 63)
+            p.drawEllipse(QPointF(88, y + 9.5), 3.4, 3.4)
+            self.txt(p, 97, y, 100, 19, pr["name"], 6.9, T["text"], 63)
             self.txt(p, 192, y, 84, 19, f"{SHAPES[pr['shape']]} · {pr['size']} · {pr['thickness']}", 5.8, T["muted"], 50)
             if on:
-                self.txt(p, 270, y, 40, 19, "Active", 5.9, T["text"], 75, Qt.AlignVCenter | Qt.AlignRight)
-            self.small_button(p, f"pf:save:{i}", QRectF(316, y + 1.5, 16, 16), draw_save)
-            self.small_button(p, f"pf:del:{i}", QRectF(334, y + 1.5, 16, 16), draw_close)
+                self.txt(p, 268, y, 40, 19, "Active", 5.9, T["text"], 75, Qt.AlignVCenter | Qt.AlignRight)
+            self.small_button(p, f"pf:save:{i}", QRectF(313, y + 1.5, 16, 16), draw_save)
+            self.small_button(p, f"pf:del:{i}", QRectF(331, y + 1.5, 16, 16), draw_close)
         self.sect(p, 3.0)
         self.card(p, RIGHT, "Manage")
         can_add = len(profs) < MAX_PROFILES
@@ -4914,14 +4552,14 @@ class MainWindow(QWidget):
         else:
             rr(p, QRectF(376, 102, 122, 22), 3.5, None, fade(T["text"], 0.25), 0.8)
             self.txt(p, 376, 102, 122, 22, "Limit reached", 6.4, T["muted"], 57, Qt.AlignCenter)
-        self.txt(p, 376, 132, 124, 90, "Click a profile to apply it. Double-click to rename. "
+        self.txt(p, 376, 132, 122, 90, "Click a profile to apply it. Double-click to rename. "
                  "The disk icon overwrites it with the current crosshair.", 5.9, T["muted"], 50,
                  int(Qt.AlignLeft) | int(Qt.AlignTop) | int(Qt.TextWordWrap))
         self.sect(p, 3.8)
         self.card(p, BOTTOM)
         self.label(p, 78, 259, "Next profile hotkey")
         self.hotkey_pill(p, "hotkey_next", 200, 250, c["hotkey_next"])
-        self.txt(p, 306, 246, 190, 26, "Cycles through your saved profiles, also in games.", 5.9, T["muted"], 50,
+        self.txt(p, 306, 246, 192, 26, "Cycles through your saved profiles, also in games.", 5.9, T["muted"], 50,
                  int(Qt.AlignLeft) | int(Qt.AlignVCenter) | int(Qt.TextWordWrap))
         if self.hk_err:
             self.txt(p, 200, 268, 270, 9, self.hk_err, 5.8, T["danger"], 57)
@@ -4952,32 +4590,31 @@ class MainWindow(QWidget):
         self.sect(p, 1.5)
         self.card(p, QRectF(LEFT.x(), LEFT.y(), LEFT.width(), 144), "Theme", "4 themes")
         for i, name in enumerate(THEMES):
-            self.theme_tile(p, name, QRectF(78 + 70 * i, 100, 64, 36))
+            self.theme_tile(p, name, QRectF(78 + 69.5 * i, 100, 63.5, 36))
         self.sect(p, 2.5)
         self.label(p, 78, 160, "Custom colors", 6.6, T["muted"], 57)
         for i, (key, title) in enumerate((("custom_accent", "Accent"), ("custom_bg", "Background"), ("custom_text", "Text"))):
             cy = 178 + 18 * i
             self.label(p, 78, cy, title)
-            self.color_pill(p, 160, cy, c[key], key, 84)
+            self.color_pill(p, 140, cy, c[key], key, 84)
         self.sect(p, 3.0)
         self.card(p, QRectF(RIGHT.x(), RIGHT.y(), RIGHT.width(), 144), "Preview")
-        r = QRectF(376, 102, 122, 64)
+        r = QRectF(376, 102, 122, 40)
         rr(p, r, 4, T["bg_mid"], fade(T["text"], 0.4), 0.7)
         p.fillRect(QRectF(r.x() + 0.5, r.y() + 0.5, 14, r.height() - 1), rgba(0, 0, 0, 50) if T["dark"] else rgba(0, 0, 0, 14))
-        rr(p, QRectF(r.x() + 20, r.y() + 7, r.width() - 26, r.height() - 14), 3, T["card"], T["card_border"], 0.5)
-        rr(p, QRectF(r.x() + 25, r.y() + 14, 44, 3.5), 1.7, fade(T["text"], 0.85))
-        rr(p, QRectF(r.x() + 25, r.y() + 26, r.width() - 36, 3), 1.5, T["track"])
-        rr(p, QRectF(r.x() + 25, r.y() + 26, (r.width() - 36) * 0.6, 3), 1.5, T["accent"])
-        rr(p, QRectF(r.x() + 25, r.y() + 38, 38, 12), 3, T["accent"])
-        self.txt(p, 376, 172, 122, 14, THEMES[c["theme"]][0], 9, T["text"], 75)
+        rr(p, QRectF(r.x() + 20, r.y() + 5, r.width() - 26, r.height() - 10), 3, T["card"], T["card_border"], 0.5)
+        rr(p, QRectF(r.x() + 25, r.y() + 10, 44, 3.5), 1.7, fade(T["text"], 0.85))
+        rr(p, QRectF(r.x() + 25, r.y() + 18, r.width() - 36, 3), 1.5, T["track"])
+        rr(p, QRectF(r.x() + 25, r.y() + 18, (r.width() - 36) * 0.6, 3), 1.5, T["accent"])
+        rr(p, QRectF(r.x() + 25, r.y() + 25, 38, 9), 3, T["accent"])
         self.button(p, "reset:theme", QRectF(376, 196, 122, 22), "Reset theme")
         self.sect(p, 3.8)
         self.card(p, QRectF(BOTTOM.x(), 230, BOTTOM.width(), 50))
         self.label(p, 78, 245, "Tab animation")
         for i, mode in enumerate(PAGE_ANIMS):
-            self.button(p, f"pa:{mode}", QRectF(168 + 66 * i, 236, 62, 18), PAGE_ANIM_NAMES[i], self.v("pa:" + mode))
+            self.button(p, f"pa:{mode}", QRectF(140 + (362.0 / len(PAGE_ANIMS)) * i, 236, 362.0 / len(PAGE_ANIMS) - 4, 18), PAGE_ANIM_NAMES[i], self.v("pa:" + mode))
         self.label(p, 78, 267, "Animation speed")
-        self.slider(p, "anis", 168, 452, 267, c["anim_speed"], *RANGES["anim_speed"],
+        self.slider(p, "anis", 140, 462, 267, c["anim_speed"], *RANGES["anim_speed"],
                     lambda v: c.set("anim_speed", v), f"{c['anim_speed'] / 100.0:.1f}x")
 
     def page_more(self, p):
@@ -4996,17 +4633,17 @@ class MainWindow(QWidget):
         self.txt(p, 376, 120, 122, 20, "Starts minimized in the tray", 5.8, T["muted"], 50)
         self.label(p, 376, 156, "Auto-update", 6.5)
         self.toggle(p, "tog:upd", 472, 149.5)
-        self.button(p, "act:update", QRectF(376, 171, 124, 15), "Checking…" if self.upd_busy else "Check for updates", 0.0, 6.2)
-        self.txt(p, 376, 189, 124, 38, self.upd_text, 5.6, T["muted"], 50,
+        self.button(p, "act:update", QRectF(376, 171, 122, 16), "Checking…" if self.upd_busy else "Check for updates", 0.0, 6.2)
+        self.txt(p, 376, 191, 122, 36, self.upd_text, 5.6, T["muted"], 50,
                  int(Qt.AlignLeft) | int(Qt.AlignTop) | int(Qt.TextWordWrap))
         self.sect(p, 3.8)
         self.card(p, BOTTOM)
         self.label(p, 78, 259, "Menu hotkey")
-        self.hotkey_pill(p, "menu_hotkey", 150, 250, self.cfg["menu_hotkey"])
-        self.txt(p, 256, 246, 244, 26, "Opens this window when it is closed (hides it when it is in front) — also in a game.",
+        self.hotkey_pill(p, "menu_hotkey", 140, 250, self.cfg["menu_hotkey"])
+        self.txt(p, 246, 246, 252, 26, "Opens this window when it is closed (hides it when it is in front) — also in a game.",
                  5.9, T["muted"], 50, int(Qt.AlignLeft) | int(Qt.AlignVCenter) | int(Qt.TextWordWrap))
         if self.hk_err:
-            self.txt(p, 150, 268, 270, 9, self.hk_err, 5.8, T["danger"], 57)
+            self.txt(p, 140, 268, 270, 9, self.hk_err, 5.8, T["danger"], 57)
 
     # ── Отрисовка ──
     def _draw_content(self, p):
@@ -5017,7 +4654,7 @@ class MainWindow(QWidget):
             p.setClipRect(VIEW, Qt.IntersectClip)                # не заходит на кнопки окна сверху
         self.sect(p, 1)
         self.draw_header(p)
-        (self.page_overview, self.page_crosshair, self.page_zoom, self.page_motion_blur, self.page_display,
+        (self.page_overview, self.page_crosshair, self.page_zoom, self.page_display,
          self.page_macro, self.page_profiles, self.page_customize, self.page_more)[self.page](p)
 
     def _paint_zoom(self, p, clip, t):
@@ -5094,12 +4731,6 @@ class MainWindow(QWidget):
             p.setOpacity(1.0)
             th = 198.0 * 202.0 / (202.0 + mx)
             rr(p, QRectF(510.2, 82 + (198.0 - th) * self._sc / mx, 1.8, th), 0.9, fade(T["text"], 0.30))
-        p.resetTransform()
-        p.setOpacity(1.0)
-        f = self.v("fade", 0.0)
-        if self._fade_pm is not None and f > 0.01:
-            p.setOpacity(f)
-            p.drawPixmap(0, 0, self._fade_pm)
 
     # ── Мышь и клавиатура ──
     def _pt(self, e):
@@ -5222,10 +4853,11 @@ class MainWindow(QWidget):
             c.set("shape", arg)
         elif kind == "thm":
             c.set("theme", arg)
+        elif hid == "toast:move":
+            if self.toast:
+                self.toast.preview()
         elif kind == "zl":
             c.set("zoom_level", int(arg))
-        elif kind == "mr":
-            c.set("mb_fps", int(arg))
         elif kind == "slider":
             self.drag = hid
             self._set_slider(hid, pt.x())
@@ -5551,11 +5183,11 @@ def main():
     overlay = Overlay(cfg)
     stage(0.45, "Загрузка окна лупы…")
     zoom = ZoomWindow(cfg)
-    stage(0.60, "Загрузка Motion Blur…")
-    blur = MotionBlur(cfg)
-    blur.others = (overlay, zoom)
     display = DisplayFX(cfg)
     macro = MacroEngine(cfg)
+    toast = ToastWindow(cfg)
+    toast.macro = macro
+    macro.state_changed.connect(toast.on_macro_state)
     pending, upd_text = None, "Automatic checks are off" if not cfg["auto_update"] else "Not checked yet"
     if check is not None:
         stage(0.62, "Checking for updates…")
@@ -5579,7 +5211,7 @@ def main():
         splash.show()
         ok, err = perform_update(pending, splash)
         if ok:
-            for fn in (zoom.shutdown, blur.shutdown, display.shutdown, macro.shutdown):
+            for fn in (zoom.shutdown, display.shutdown, macro.shutdown):
                 try:
                     fn()
                 except Exception:
@@ -5610,22 +5242,21 @@ def main():
     app.aboutToQuit.connect(hotkeys.unregister)
     app.aboutToQuit.connect(cfg.save)
     app.aboutToQuit.connect(zoom.shutdown)
-    app.aboutToQuit.connect(blur.shutdown)
     app.aboutToQuit.connect(display.shutdown)
     app.aboutToQuit.connect(macro.shutdown)
+    app.aboutToQuit.connect(toast.close)
     app.aboutToQuit.connect(stop_update_workers)
 
     stage(0.88, "Создание интерфейса…", False)
     window = MainWindow(cfg, hotkeys)
     window.zoom = zoom
-    window.blur = blur
     window.display = display
     window.macro = macro
+    window.toast = toast
     hotkeys.block = lambda: bool(window.capturing)
     hotkeys.busy = lambda: macro.running
-    macro.state_changed.connect(window.update)
+    macro.state_changed.connect(window.macro_changed)
     window.upd_info, window.upd_text = pending, upd_text
-    blur.sync()                                          # включённый ранее эффект стартует сам
     display.sync()                                       # сохранённая цветокоррекция применяется сразу
     window.set_hotkey_error(not hotkey_ok)
     QLocalServer.removeServer(SERVER_NAME)

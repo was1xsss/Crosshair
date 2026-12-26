@@ -43,8 +43,8 @@ try:
     from PyQt5 import sip
 except ImportError:                                      # старые сборки PyQt5
     import sip
-from PyQt5.QtWidgets import (QAction, QApplication, QColorDialog, QDialog, QInputDialog, QLineEdit, QMenu,
-                             QMessageBox, QPushButton, QSystemTrayIcon, QWidget)
+from PyQt5.QtWidgets import (QAction, QApplication, QColorDialog, QDialog, QHBoxLayout, QLabel, QLayout, QLineEdit, QMenu,
+                             QPushButton, QSystemTrayIcon, QVBoxLayout, QWidget)
 
 IS_WIN = sys.platform == "win32"
 ZOOM_LEVELS = (2, 4, 8, 16)
@@ -53,7 +53,7 @@ CONFIG_PATH = Path.home() / "crosshair_config.json"
 LOG_PATH = Path.home() / "crosshair_error.log"
 SERVER_NAME = "wQsCrosshairOverlay"
 BRAND = "Crosshair"
-VERSION = "v3.4"                  # единственное место с версией; сравнивается числами (v2.10 > v2.9)
+VERSION = "v3.5"                  # единственное место с версией; сравнивается числами (v2.10 > v2.9)
 
 DEFAULTS = {
     "visible": True,
@@ -65,7 +65,7 @@ DEFAULTS = {
     "opacity": 100,                # %
     "center_dot": False,
     "hotkey": "Ctrl+Shift+F10",
-    "theme": "black",              # black (Graphite) | white | violet | custom
+    "theme": "black",              # black (Graphite) | white | custom
     "custom_accent": "#2dd4bf",
     "custom_bg": "#14232b",
     "custom_text": "#e8f4f2",
@@ -276,39 +276,14 @@ def derive(bg, text, accent, mountains=True, glow=1.0):
     return th
 
 
-def violet():
-    """Эталонная палитра: подобрана по скриншоту."""
-    th = derive("#2b2358", "#f5f2ff", "#9270F5")
-    th.update(
-        sky=[(0, QColor("#454a96")), (0.22, QColor("#5758a3")), (0.42, QColor("#6a5fab")),
-             (0.58, QColor("#70508c")), (0.72, QColor("#5a4378")), (1, QColor("#2a2158"))],
-        glows=[(435, 66, 72, rgba(165, 125, 200, 190)), (60, 150, 95, rgba(150, 95, 140, 115)),
-               (330, 108, 100, rgba(100, 95, 170, 70)), (435, 122, 62, rgba(60, 70, 150, 150))],
-        ridge_far=rgba(78, 66, 138, 235), ridge_mid=QColor("#3a2f70"), ridge_near=QColor("#1b1948"),
-        bottom=rgba(8, 8, 28, 235), snow=rgba(190, 165, 240, 95),
-        side_ov=rgba(14, 8, 44, 46), panel_ov=rgba(255, 255, 255, 16), panel_line=rgba(255, 255, 255, 46),
-        card=rgba(34, 22, 86, 72), card_border=rgba(255, 255, 255, 22), field=rgba(28, 16, 70, 120),
-        field_border=rgba(255, 255, 255, 26), track=rgba(18, 10, 48, 135),
-        nav_off=rgba(212, 203, 250, 225), muted=rgba(235, 230, 255, 150),
-        accent=QColor("#9270F5"), accent_lt=QColor("#a98bff"), accent_dk=QColor("#7452e8"),
-        pill_a=QColor(98, 54, 228), pill_b=QColor(126, 96, 244), pill_border=rgba(170, 142, 255, 150),
-        toggle_on=QColor(88, 30, 224), knob=QColor(220, 201, 255), toggle_off=rgba(255, 255, 255, 50),
-        preview_bg=rgba(50, 40, 120, 64), preview_border=rgba(255, 255, 255, 64), dialog=QColor("#231c4d"),
-        on_accent=QColor("#ffffff"))
-    return th
-
-
 THEMES = {
     "black": ("Graphite", dict(bg="#2b2c2f", text="#f2f2f3", accent="#f2f2f5", glow=0.25)),
     "white": ("White", dict(bg="#eeeef4", text="#1e1b33", accent="#7c5cf0")),
-    "violet": ("Violet", None),
     "custom": ("Custom", None),
 }
 
 
 def theme_for(name, cfg):
-    if name == "violet":
-        return violet()
     if name == "custom":
         return derive(cfg["custom_bg"], cfg["custom_text"], cfg["custom_accent"])
     return derive(**THEMES[name][1])
@@ -326,7 +301,7 @@ def apply_theme(cfg):
 def menu_qss():
     c = {k: css(v) for k, v in T.items() if isinstance(v, QColor)}
     return (f"QMenu {{ background: {c['dialog']}; color: {c['text']}; border: 1px solid {c['field_border']}; "
-            f"border-radius: 10px; padding: 4px; }} QMenu::item {{ padding: 7px 22px; border-radius: 6px; }} "
+            f"border-radius: 0px; padding: 4px; }} QMenu::item {{ padding: 7px 22px; border-radius: 3px; }} "
             f"QMenu::item:selected {{ background: {c['accent']}; color: {c['on_accent']}; }} "
             f"QMenu::separator {{ height: 1px; background: {c['line']}; margin: 4px 8px; }}")
 
@@ -426,8 +401,8 @@ def clean(key, value):
                 and all(isinstance(i, int) and not isinstance(i, bool) and 0 <= i < GRID * GRID for i in value)):
             return sorted(set(value))
     elif key == "theme":
-        if value == "newyear":                             # тестовая новогодняя тема убрана — возвращаем Violet
-            value = "violet"
+        if value == "newyear":                             # тестовая новогодняя тема убрана — возвращаем Graphite
+            value = "black"
         if isinstance(value, str) and value in THEMES:
             return value
     elif key in ("color", "custom_accent", "custom_bg", "custom_text"):
@@ -1211,57 +1186,126 @@ def license_gate(cfg, splash):
             splash.license_error(LICENSE_MESSAGES[status])
 
 
-class ConfirmDialog(QDialog):
-    """Диалог подтверждения в стиле окна приложения: без системного заголовка, тёмная карточка, тонкие кнопки."""
+class AppDialog(QDialog):
+    """Окно в стиле меню: тёмный верхний бар с крестиком, матовое тело, белая главная кнопка."""
 
-    def __init__(self, parent, title, text, yes_text, no_text):
+    BAR = 34
+
+    def __init__(self, parent, title, width=340):
         super().__init__(parent, Qt.Dialog | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
-        self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setModal(True)
-        self._title, self._text = title, text
-        self.setFixedSize(300, 138)
-        border, hover = css(fade(T["text"], 0.75)), css(fade(T["text"], 0.12))
-        self.setStyleSheet(f"QPushButton {{ background: transparent; color: {css(T['text'])}; border: 1px solid {border}; "
-                           f"border-radius: 7px; font-weight: 600; font-size: 13px; }} "
-                           f"QPushButton:hover {{ background: {hover}; }} "
-                           f"QPushButton:default {{ border: 1px solid {css(T['accent'])}; }}")
-        self.yes, self.no = QPushButton(yes_text, self), QPushButton(no_text, self)
-        self.yes.setGeometry(20, 92, 126, 30)
-        self.no.setGeometry(154, 92, 126, 30)
-        for b in (self.yes, self.no):
-            b.setCursor(Qt.PointingHandCursor)
-            b.setAutoDefault(False)
-        self.no.setDefault(True)
-        self.yes.clicked.connect(self.accept)
-        self.no.clicked.connect(self.reject)
+        self.setWindowTitle(title)
+        self.setWindowIcon(make_tray_icon())
+        self.setFixedWidth(width)
+        self._drag = None
+        c = {k: css(v) for k, v in T.items() if isinstance(v, QColor)}
+        self.setStyleSheet(
+            f"QWidget {{ color: {c['text']}; font-size: 13px; }} "
+            f"QPushButton {{ background: transparent; border: 1px solid {css(fade(T['text'], 0.30))}; border-radius: 4px; "
+            f"padding: 6px 18px; min-width: 70px; font-weight: 600; }} "
+            f"QPushButton:hover {{ background: {css(fade(T['text'], 0.12))}; }} "
+            f"QPushButton#main {{ background: {c['accent']}; color: {c['on_accent']}; border: 1px solid {c['accent']}; }} "
+            f"QLineEdit, QSpinBox {{ background: {c['field']}; border: 1px solid {c['field_border']}; border-radius: 4px; "
+            f"padding: 5px; selection-background-color: {c['accent']}; selection-color: {c['on_accent']}; }} "
+            f"QLineEdit:focus, QSpinBox:focus {{ border: 1px solid {c['accent']}; }}")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(16, self.BAR + 14, 16, 16)
+        outer.setSpacing(14)
+        outer.setSizeConstraint(QLayout.SetFixedSize)
+        self.setMinimumWidth(width)
+        self.body = QVBoxLayout()
+        self.body.setSpacing(8)
+        outer.addLayout(self.body)
+        self.row = QHBoxLayout()
+        self.row.setSpacing(8)
+        self.row.addStretch(1)
+        outer.addLayout(self.row)
+        self.x = QPushButton("\u2715", self)
+        self.x.setStyleSheet("QPushButton { border: none; padding: 0px; min-width: 0px; font-weight: 400; } "
+                             "QPushButton:hover { background: rgb(232,66,88); color: white; }")
+        self.x.setGeometry(width - 36, 6, 28, 22)
+        self.x.setAutoDefault(False)
+        self.x.clicked.connect(self.reject)
+        self._width = width
+
+    def add_text(self, text):
+        lab = QLabel(text, self)
+        lab.setTextFormat(Qt.PlainText)
+        lab.setWordWrap(True)
+        lab.setFixedWidth(self._width - 32)
+        self.body.addWidget(lab)
+        return lab
+
+    def add_button(self, text, slot, main=False):
+        btn = QPushButton(text, self)
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setAutoDefault(False)
+        if main:
+            btn.setObjectName("main")
+            btn.setDefault(True)
+        btn.clicked.connect(slot)
+        self.row.addWidget(btn)
+        return btn
 
     def paintEvent(self, _e):
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        p.setPen(QPen(fade(T["text"], 0.22), 1.0))
-        p.setBrush(T["bg_mid"])
-        p.drawRoundedRect(r, 10, 10)
+        p.fillRect(self.rect(), T["dialog"])
+        p.fillRect(0, 0, self.width(), self.BAR, T["bg_top"])
         p.setPen(T["text"])
-        p.setFont(ui_font(15, 75))
-        p.drawText(QRectF(20, 14, 260, 24), Qt.AlignVCenter | Qt.AlignLeft, self._title)
-        p.setPen(T["muted"])
-        p.setFont(ui_font(13, 50))
-        p.drawText(QRectF(20, 42, 260, 40), Qt.AlignTop | Qt.AlignLeft | Qt.TextWordWrap, self._text)
+        p.setFont(ui_font(13, 75))
+        p.drawText(QRectF(16, 0, self.width() - 60, self.BAR), Qt.AlignVCenter | Qt.AlignLeft, self.windowTitle())
+        p.setPen(QPen(fade(T["text"], 0.20), 1.0))
+        p.setBrush(Qt.NoBrush)
+        p.drawRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5))
 
     def mousePressEvent(self, e):
-        handle = self.windowHandle()
-        if e.button() == Qt.LeftButton and e.pos().y() < 40 and handle is not None and hasattr(handle, "startSystemMove"):
-            handle.startSystemMove()
+        if e.button() == Qt.LeftButton and e.pos().y() < self.BAR:
+            self._drag = e.globalPos() - self.pos()
+
+    def mouseMoveEvent(self, e):
+        if self._drag is not None:
+            self.move(e.globalPos() - self._drag)
+
+    def mouseReleaseEvent(self, _e):
+        self._drag = None
+
+    def run(self):
+        self.adjustSize()
+        parent = self.parentWidget()
+        if parent is not None:
+            c = parent.frameGeometry().center()
+        else:
+            c = QApplication.primaryScreen().availableGeometry().center()
+        self.move(c.x() - self.width() // 2, c.y() - self.height() // 2)
+        return self.exec_() == QDialog.Accepted
 
 
 def confirm_dialog(parent, title, text, yes_text="Yes", no_text="No"):
-    dlg = ConfirmDialog(parent, title, text, yes_text, no_text)
-    dlg.setWindowIcon(make_tray_icon())
-    if parent is not None:
-        c = parent.frameGeometry().center()
-        dlg.move(c.x() - dlg.width() // 2, c.y() - dlg.height() // 2)
-    return dlg.exec_() == QDialog.Accepted
+    dlg = AppDialog(parent, title)
+    dlg.add_text(text)
+    dlg.add_button(no_text, dlg.reject, main=True)          # безопасный ответ по Enter
+    dlg.add_button(yes_text, dlg.accept)
+    return dlg.run()
+
+
+def message_dialog(parent, title, text):
+    dlg = AppDialog(parent, title, 380)
+    dlg.add_text(text)
+    dlg.add_button("OK", dlg.accept, main=True)
+    dlg.run()
+
+
+def input_dialog(parent, title, label, value):
+    """Возвращает введённую строку или None."""
+    dlg = AppDialog(parent, title)
+    dlg.add_text(label)
+    edit = QLineEdit(value, dlg)
+    edit.selectAll()
+    dlg.body.addWidget(edit)
+    dlg.add_button("Cancel", dlg.reject)
+    dlg.add_button("Save", dlg.accept, main=True)
+    edit.setFocus()
+    return edit.text() if dlg.run() else None
 
 
 def dark_titlebar(widget, bg=None, fg=None):
@@ -1286,18 +1330,13 @@ def dark_titlebar(widget, bg=None, fg=None):
 
 
 def ask_install(info):
-    box = QMessageBox(QMessageBox.Question, "Crosshair update",
-                      f"Crosshair {info['version']} is available (you have {VERSION}).\n\n"
-                      f"Download size: {fmt_size(info['size'])}. Crosshair will close, update itself and start again.\n"
-                      f"Your settings, profiles and hotkeys are kept.")
-    yes = box.addButton("Install now", QMessageBox.AcceptRole)
-    box.addButton("Later", QMessageBox.RejectRole)
-    box.setWindowIcon(make_tray_icon())
-    box.setStyleSheet(dialog_qss())
-    box.setWindowFlag(Qt.WindowStaysOnTopHint, True)
-    dark_titlebar(box, T.get("dialog"), T.get("text"))
-    box.exec_()
-    return box.clickedButton() is yes
+    dlg = AppDialog(None, "Crosshair update", 380)
+    dlg.add_text(f"Crosshair {info['version']} is available (you have {VERSION}).\n\n"
+                 f"Download size: {fmt_size(info['size'])}. Crosshair will close, update itself and start again.\n"
+                 f"Your settings, profiles and hotkeys are kept.")
+    dlg.add_button("Later", dlg.reject)
+    dlg.add_button("Install now", dlg.accept, main=True)
+    return dlg.run()
 
 
 def perform_update(info, splash):
@@ -2759,6 +2798,8 @@ def screen_info():
 DW, DH = 520.0, 292.0
 TOP = 12.0                            # сколько верхнего поля срезано: полоска с кнопками стала ниже
 WIN = QRectF(6, 6 + TOP, 508, 280 - TOP)   # тело окна
+NAVX = 20                                   # на сколько главное меню шире слева (под разделы)
+MWIN = WIN.adjusted(-NAVX, 0, 0, 0)
 VH = DH - TOP                         # видимая высота окна в дизайн-координатах
 SIDE_R = 62.0                         # правый край боковой панели
 HEADER = QRectF(68, 34, 440, 40)      # карточка-заголовок страницы
@@ -3262,7 +3303,7 @@ TOGGLE_KEYS = {"tog:overlay": "visible", "tog:dot": "center_dot", "tog:outline":
                "tog:toast": "toast_enabled"}
 NAV = (("Overview", icon_home), ("Crosshair", icon_target), ("Zoom", icon_zoom), 
        ("Display", icon_display), ("Macro", icon_macro), ("Profiles", icon_gamepad), ("Customize", icon_palette), ("More", icon_gear))
-NAV_Y = (44, 73, 102, 131, 160, 189, 218, 247)
+NAV_Y = (42, 69, 108, 135, 162, 201, 228, 264)   # группы: между ними линии
 CROSS_PAGE = 1
 DISPLAY_PAGE = 3
 MACRO_PAGE = 4
@@ -3570,9 +3611,9 @@ class MainWindow(QWidget):
         self.setWindowTitle(BRAND)
 
         avail = QApplication.primaryScreen().availableGeometry()
-        self.base_s = min(2.0, avail.width() * 0.8 / DW, avail.height() * 0.8 / VH)
+        self.base_s = min(2.0, avail.width() * 0.8 / (DW + NAVX), avail.height() * 0.8 / VH)
         self.s, self.zoomed = self.base_s, False
-        self.setFixedSize(round(DW * self.s), round(VH * self.s))
+        self.setFixedSize(round((DW + NAVX) * self.s), round(VH * self.s))
 
         self.page = 1
         self.hits, self.hover, self.drag, self._sl = [], None, None, {}
@@ -3702,7 +3743,7 @@ class MainWindow(QWidget):
         edit, s = self.edits[key], self.s
         edit.setFont(ui_font(7.0 * s, 57))
         edit.setStyleSheet(self._edit_qss())
-        edit.setGeometry(round(rect.x() * s), round((rect.y() - self._sc - TOP) * s), round(rect.width() * s), round(rect.height() * s))
+        edit.setGeometry(round((rect.x() + NAVX) * s), round((rect.y() - self._sc - TOP) * s), round(rect.width() * s), round(rect.height() * s))
         edit.setText(self.color_get(key).upper())
         edit.show()
         edit.setFocus()
@@ -3736,7 +3777,7 @@ class MainWindow(QWidget):
     def set_scale(self, s):
         self.s = s
         self._zoom_pm = None
-        self.setFixedSize(round(DW * s), round(VH * s))
+        self.setFixedSize(round((DW + NAVX) * s), round(VH * s))
         self.end_edit()
         self.update()
 
@@ -3756,7 +3797,7 @@ class MainWindow(QWidget):
 
     def toggle_size(self):
         avail = QApplication.primaryScreen().availableGeometry()
-        target = self.base_s if self.zoomed else max(self.base_s, min(avail.width() * 0.94 / DW, avail.height() * 0.94 / VH))
+        target = self.base_s if self.zoomed else max(self.base_s, min(avail.width() * 0.94 / (DW + NAVX), avail.height() * 0.94 / VH))
         self.zoomed = not self.zoomed
         center = self.frameGeometry().center()
         self.set_scale(target)
@@ -3818,11 +3859,15 @@ class MainWindow(QWidget):
 
     # ── Диалоги цвета и пипетка ──
     def pick_color(self, initial, apply):
-        dlg = QColorDialog(QColor(initial), self)
-        dlg.setOption(QColorDialog.DontUseNativeDialog, True)
-        dlg.setStyleSheet(dialog_qss())
-        dlg.currentColorChanged.connect(lambda c: apply(c.name()))
-        if dlg.exec_() != QDialog.Accepted:
+        dlg = AppDialog(self, "Choose color", 560)
+        picker = QColorDialog(QColor(initial))
+        picker.setWindowFlags(Qt.Widget)
+        picker.setOptions(QColorDialog.DontUseNativeDialog | QColorDialog.NoButtons)
+        picker.currentColorChanged.connect(lambda c: apply(c.name()))
+        dlg.body.addWidget(picker)
+        dlg.add_button("Cancel", dlg.reject)
+        dlg.add_button("Apply", dlg.accept, main=True)
+        if not dlg.run():
             apply(QColor(initial).name())
 
     def start_eyedropper(self, apply):
@@ -3864,7 +3909,7 @@ class MainWindow(QWidget):
         self.txt(p, x, cy - 6, 130, 12, text, size, color or T["text"], weight)
 
     def card(self, p, rect, title=None, right=None):
-        rr(p, rect, 6, T["card"], T["card_border"])
+        rr(p, rect, 3.5, T["card"], T["card_border"])
         if title:
             self.txt(p, rect.x() + 10, rect.y() + 5, rect.width() - 20, 12, title, 7.4, T["text"], 75)
         if right:
@@ -3928,17 +3973,20 @@ class MainWindow(QWidget):
 
     def button(self, p, hid, rect, text, sel=0.0, size=6.4):
         """Кнопка с тонкой светлой рамкой; выбранная заливается белым (как в PlexusX)."""
+        if rect.height() > 15 and not hid.startswith("zl:"):     # компактные кнопки
+            rect = QRectF(rect.x(), rect.center().y() - 7, rect.width(), 14)
+            size = min(size, 6.2)
         self.reg(hid, rect.x(), rect.y(), rect.width(), rect.height())
         h = self.hov(hid)
         fill = mixc(fade(T["text"], 0.10 * h), T["accent"], sel)
-        rr(p, rect, 3.5, fill, mixc(fade(T["text"], 0.78), T["accent"], sel), 0.85)
+        rr(p, rect, 3.5, fill, mixc(fade(T["text"], 0.30), T["accent"], sel), 0.75)
         self.txt(p, rect.x(), rect.y(), rect.width(), rect.height(), text, size,
                  mixc(T["text"], T["on_accent"], sel), 63 if sel > 0.5 else 57, Qt.AlignCenter)
 
     def small_button(self, p, hid, rect, icon):
         self.reg(hid, rect.x(), rect.y(), rect.width(), rect.height())
         h = self.hov(hid)
-        rr(p, rect, 3.5, fade(T["text"], 0.10 * h), fade(T["text"], 0.55 + 0.25 * h), 0.8)
+        rr(p, rect, 3.5, fade(T["text"], 0.10 * h), fade(T["text"], 0.28 + 0.3 * h), 0.75)
         icon(p, rect.center().x(), rect.center().y(), mixc(T["nav_off"], T["text"], h))
 
     def slider(self, p, hid, x0, x1, cy, value, lo, hi, setter, text=None, mark=None, bipolar=False, rainbow_fill=False,
@@ -4004,7 +4052,11 @@ class MainWindow(QWidget):
         self.reg(hid, rect.x(), rect.y(), rect.width(), rect.height())
         k, hv = self.v(hid), self.hov(hid)
         rr(p, rect, 3.5, mixc(fade(T["text"], 0.10 * hv), T["accent"], k), mixc(fade(T["text"], 0.78), T["accent"], k), 0.85)
-        style_glyph(p, shape, rect.center().x(), rect.center().y(), mixc(T["text"], T["on_accent"], k))
+        p.save()
+        p.translate(rect.center())
+        p.scale(0.9, 0.9)
+        style_glyph(p, shape, 0, 0, mixc(T["text"], T["on_accent"], k))
+        p.restore()
 
     def crosshair_preview(self, p, cx, cy):
         """Контуры прицела считаются долго, поэтому картинка пересчитывается только при изменении вида."""
@@ -4046,27 +4098,27 @@ class MainWindow(QWidget):
     def draw_sidebar(self, p):
         pos = self.v("navpos", float(self.page))
         cy = self.nav_center(pos)
-        rr(p, QRectF(11, cy - 13, 46, 26), 6, fade(T["text"], 0.10))             # плавно «едущая» подсветка
-        rr(p, QRectF(7.0, cy - 7, 2.2, 14), 1.1, T["accent"])                    # белая отметка слева, как в PlexusX
+        rr(p, QRectF(-6, cy - 12, 62, 24), 4, fade(T["text"], 0.13))           # плавно «едущая» подсветка
+        for y in (88.5, 181.5, 246):                                                 # линии между группами
+            p.fillRect(QRectF(-2, y, 54, 0.7), fade(T["text"], 0.18))
         for i, (name, icon) in enumerate(NAV):
             c = NAV_Y[i]
             hid = f"nav:{i}"
-            self.reg(hid, 10, c - 13, 48, 26)
+            self.reg(hid, -6, c - 13, 62, 26)
             h, k = self.hov(hid), max(0.0, 1.0 - abs(pos - i))
             if h > 0.01 and k < 0.99:
-                rr(p, QRectF(11, c - 13, 46, 26), 6, fade(T["text"], 0.06 * h * (1 - k)))
+                rr(p, QRectF(-6, c - 12, 62, 24), 4, fade(T["text"], 0.06 * h * (1 - k)))
             col = mixc(mixc(T["muted"], T["text"], h * 0.6), T["text"], k)
             p.save()
-            p.translate(34, c - 3.5)
-            p.scale(0.74, 0.74)                                                  # иконка целиком между подписями
+            p.translate(6, c)
+            p.scale(0.66, 0.66)
             icon(p, 0, 0, col)
             p.restore()
-            self.txt(p, 8, c + 5, 52, 10, name, 5.6, col, 57, Qt.AlignCenter)
-        self.txt(p, 8, 270, 52, 10, VERSION, 5.4, fade(T["muted"], 0.7), 50, Qt.AlignCenter)
+            self.txt(p, 18, c - 6, 38, 12, name, 6.6, col, 75 if k > 0.5 else 57, Qt.AlignLeft | Qt.AlignVCenter)
 
     def draw_window_buttons(self, p):
-        for hid, cx, kind in (("win:min", 478, "min"), ("win:close", 498, "close")):
-            rect = QRectF(cx - 8, 20.5, 16, 11)
+        for hid, cx, kind in (("win:min", 481, "min"), ("win:close", 501, "close")):
+            rect = QRectF(cx - 9, 19.5, 18, 12.5)
             self.reg(hid, rect.x(), rect.y(), rect.width(), rect.height())
             h = self.hov(hid)
             if h > 0.01:
@@ -4084,24 +4136,13 @@ class MainWindow(QWidget):
     def draw_header(self, p):
         c = self.cfg
         title, sub = PAGE_INFO[self.page]
-        rr(p, HEADER, 6, T["card"], T["card_border"])
+        rr(p, HEADER, 3.5, T["card"], T["card_border"])
         self.txt(p, 80, 37, 260, 18, title, 12.5, T["text"], 75)
         self.txt(p, 80, 55, 300, 10, sub, 6.3, T["muted"], 50)
         if self.page == DISPLAY_PAGE:
             return self.draw_display_status(p)
         if self.page == MACRO_PAGE:
             return self.draw_macro_status(p)
-        on = c["visible"]
-        col = QColor("#3ddc84") if on else T["muted"]                            # статус «Live»
-        p.setPen(QPen(col, 1.1, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        p.setBrush(Qt.NoBrush)
-        p.drawEllipse(QPointF(414, 54), 5.2, 5.2)
-        if on:
-            p.drawPolyline(QPolygonF([QPointF(411.6, 54.2), QPointF(413.4, 56.0), QPointF(416.6, 52.2)]))
-        else:
-            p.drawLine(QPointF(411.8, 54), QPointF(416.2, 54))
-        self.txt(p, 424, 44, 80, 10, "Live" if on else "Paused", 7.2, T["text"], 75)
-        self.txt(p, 424, 55, 82, 9, f"{SHAPES[c['shape']]} · {c['size']} px", 5.8, T["muted"], 50)
 
     def draw_display_status(self, p):
         """Справа в заголовке вкладки Display: состояние эффекта и параметры основного монитора."""
@@ -4143,16 +4184,15 @@ class MainWindow(QWidget):
                 p.drawEllipse(QPointF(214, y), 3.2, 3.2)
             self.txt(p, 222 if dot is not None else 210, y - 6, 140, 12, val, 7.0, T["text"], 57)
         self.sect(p, 2.5)
-        self.card(p, RIGHT, "Quick actions")
-        self.button(p, "act:overlay", QRectF(376, 102, 122, 22), "Toggle crosshair")
-        self.button(p, "act:next", QRectF(376, 130, 122, 22), "Next profile")
-        self.button(p, "act:zoom", QRectF(376, 158, 122, 22), "Zoom window")
-        self.txt(p, 376, 188, 124, 36, "Hotkeys keep working while you play.", 5.9, T["muted"], 50,
-                 int(Qt.AlignLeft) | int(Qt.AlignTop) | int(Qt.TextWordWrap))
+        self.card(p, RIGHT, "Live preview")
+        box = QRectF(376, 100, 122, 122)
+        rr(p, box, 4, None, fade(T["text"], 0.28), 0.75)
+        self.crosshair_preview(p, box.center().x(), box.center().y())
         self.sect(p, 3.5)
         self.card(p, BOTTOM)
-        self.txt(p, 78, 244, 424, 30, "Closing this window keeps Crosshair running in the tray. Right-click the tray icon to quit.",
-                 6.3, T["muted"], 50, Qt.AlignVCenter | Qt.AlignLeft)
+        self.button(p, "act:overlay", QRectF(78, 248, 136, 22), "Toggle crosshair", 1.0 if on else 0.0)
+        self.button(p, "act:next", QRectF(220, 248, 136, 22), "Next profile")
+        self.button(p, "act:zoom", QRectF(362, 248, 136, 22), "Zoom window")
 
     def page_crosshair(self, p):
         c = self.cfg
@@ -4174,20 +4214,19 @@ class MainWindow(QWidget):
         self.sect(p, 3.0)
         self.card(p, RIGHT, "Live preview")
         box = QRectF(376, 100, 122, 58)
-        rr(p, box, 4, None, fade(T["text"], 0.5), 0.8)
+        rr(p, box, 4, None, fade(T["text"], 0.28), 0.75)
         self.crosshair_preview(p, box.center().x(), box.center().y())
         self.toggle_row_at(p, 376, 172, "Enabled", "tog:overlay", 498)
         self.toggle_row_at(p, 376, 190, "Center dot", "tog:dot", 498)
         self.toggle_row_at(p, 376, 208, "Outline", "tog:outline", 498)
         self.sect(p, 3.8)
         self.card(p, BOTTOM)
-        self.label(p, 78, 259, "Hotkey")
-        self.hotkey_pill(p, "hotkey", 140, 250, c["hotkey"])
-        self.txt(p, 246, 246, 148, 26, "Press it in any game to show or hide the crosshair.", 5.9, T["muted"], 50,
+        self.hotkey_pill(p, "hotkey", 78, 250, c["hotkey"])
+        self.txt(p, 186, 246, 204, 26, "Press it in any game to show or hide the crosshair.", 5.9, T["muted"], 50,
                  int(Qt.AlignLeft) | int(Qt.AlignVCenter) | int(Qt.TextWordWrap))
         self.button(p, "reset:fx", QRectF(402, 250, 96, 18), "Reset crosshair")
         if self.hk_err:
-            self.txt(p, 140, 268, 270, 9, self.hk_err, 5.8, T["danger"], 57)
+            self.txt(p, 78, 268, 270, 9, self.hk_err, 5.8, T["danger"], 57)
         self.crosshair_extra(p)
 
     def _library_icons(self):
@@ -4263,7 +4302,7 @@ class MainWindow(QWidget):
         self.txt(p, 206, 504, 150, 30, "Click or drag to draw, right-click to erase.", 5.9, T["muted"], 50,
                  int(Qt.AlignLeft) | int(Qt.AlignTop) | int(Qt.TextWordWrap))
         box = QRectF(376, 418, 122, 58)
-        rr(p, box, 4, None, fade(T["text"], 0.5), 0.8)
+        rr(p, box, 4, None, fade(T["text"], 0.28), 0.75)
         self.crosshair_preview(p, box.center().x(), box.center().y())
         self.txt(p, 376, 484, 124, 52, "The drawing is saved with the crosshair — store it in Profiles. Color, opacity and outline still apply.",
                  5.9, T["muted"], 50, int(Qt.AlignLeft) | int(Qt.AlignTop) | int(Qt.TextWordWrap))
@@ -4438,7 +4477,9 @@ class MainWindow(QWidget):
         self.sect(p, 1.5)
         for i, m in enumerate(MACRO_MODES):                                       # четыре режима
             hid = f"mac:mode:{m}"
-            self.button(p, hid, QRectF(68 + 111.5 * i, 80, 105.5, 24), MACRO_NAMES[m], self.v(hid), 6.8)
+            if i == 0:
+                self.card(p, QRectF(68, 78, 440, 28))
+            self.button(p, hid, QRectF(71 + 109.5 * i, 81, 105.5, 22), MACRO_NAMES[m], self.v(hid), 6.8)
         self.sect(p, 2.0)
         act = QRectF(68, 110, 218, 46)                                            # активный режим
         self.card(p, act)
@@ -4451,7 +4492,7 @@ class MainWindow(QWidget):
         self.hotkey_pill(p, "macro_toggle", 294, 130, c["macro_toggle"])
         st = QRectF(398, 110, 110, 46)                                            # статус (клик — вкл/выкл)
         self.reg("mac:toggle", st.x(), st.y(), st.width(), st.height())
-        rr(p, st, 6, mixc(T["card"], T["text"], 0.05 * self.hov("mac:toggle")), T["card_border"])
+        rr(p, st, 3.5, mixc(T["card"], T["text"], 0.05 * self.hov("mac:toggle")), T["card_border"])
         text, col = {"ready": ("Ready", QColor("#3ddc84")), "running": ("Running", QColor("#3ddc84")),
                      "off": ("Off", T["muted"]), "unsupported": ("Windows only", T["danger"])}[state]
         self.txt(p, 408, 115, 94, 10, "Status", 5.8, T["muted"], 50)
@@ -4489,12 +4530,10 @@ class MainWindow(QWidget):
         self.sect(p, 1.5)
         self.card(p, LEFT, "Zoom level", "2× · 4× · 8× · 16×")
         for i, lvl in enumerate(ZOOM_LEVELS):
-            self.button(p, f"zl:{lvl}", QRectF(78 + 69.5 * i, 100, 63.5, 24), f"{lvl}×", self.v(f"zl:{lvl}"), 7.6)
-        self.toggle_row(p, 146, "Smooth image", "tog:zsmooth")
+            self.button(p, f"zl:{lvl}", QRectF(78 + 69.5 * i, 100, 63.5, 20), f"{lvl}×", self.v(f"zl:{lvl}"), 7.0)
+        self.toggle_row(p, 196, "Smooth image", "tog:zsmooth")
         self.sect(p, 2.5)
-        self.button(p, "zoom:toggle", QRectF(78, 164, 133, 20), "Show / hide window")
-        self.button(p, "zoom:reset", QRectF(217, 164, 133, 20), "Reset position")
-        self.txt(p, 78, 192, 272, 36, "Drag the window to move it, pull its edges to resize, use the mouse wheel to change the zoom.",
+        self.txt(p, 78, 214, 272, 16, "Drag the window to move it, pull its edges to resize, use the mouse wheel to change the zoom.",
                  5.9, T["muted"], 50, int(Qt.AlignLeft) | int(Qt.AlignTop) | int(Qt.TextWordWrap))
         self.sect(p, 3.0)
         self.card(p, RIGHT, "Magnifier")
@@ -4507,12 +4546,11 @@ class MainWindow(QWidget):
         self.toggle_row_at(p, 376, 196, "Enabled", "tog:zoom", 498)
         self.sect(p, 3.8)
         self.card(p, BOTTOM)
-        self.label(p, 78, 259, "Hotkey")
-        self.hotkey_pill(p, "zoom_hotkey", 140, 250, c["zoom_hotkey"])
-        self.txt(p, 246, 246, 252, 26, "Shows the center of the screen enlarged. Needs Windows 10 2004 or newer to hide itself from the capture.",
-                 5.9, T["muted"], 50, int(Qt.AlignLeft) | int(Qt.AlignVCenter) | int(Qt.TextWordWrap))
+        self.hotkey_pill(p, "zoom_hotkey", 78, 250, c["zoom_hotkey"])
+        self.button(p, "zoom:toggle", QRectF(268, 249, 112, 20), "Show / hide window")
+        self.button(p, "zoom:reset", QRectF(386, 249, 112, 20), "Reset position")
         if self.hk_err:
-            self.txt(p, 140, 268, 270, 9, self.hk_err, 5.8, T["danger"], 57)
+            self.txt(p, 78, 268, 270, 9, self.hk_err, 5.8, T["danger"], 57)
 
     @pyqtSlot()
     def macro_changed(self):                                 # сигнал из потока макроса — слот, чтобы вызов шёл в главном потоке
@@ -4546,23 +4584,19 @@ class MainWindow(QWidget):
             self.small_button(p, f"pf:del:{i}", QRectF(331, y + 1.5, 16, 16), draw_close)
         self.sect(p, 3.0)
         self.card(p, RIGHT, "Manage")
-        can_add = len(profs) < MAX_PROFILES
-        if can_add:
-            self.button(p, "pf:new", QRectF(376, 102, 122, 22), "+  New profile")
-        else:
-            rr(p, QRectF(376, 102, 122, 22), 3.5, None, fade(T["text"], 0.25), 0.8)
-            self.txt(p, 376, 102, 122, 22, "Limit reached", 6.4, T["muted"], 57, Qt.AlignCenter)
-        self.txt(p, 376, 132, 122, 90, "Click a profile to apply it. Double-click to rename. "
-                 "The disk icon overwrites it with the current crosshair.", 5.9, T["muted"], 50,
+        self.txt(p, 376, 102, 122, 110, "Click a profile to apply it. Double-click to rename. "
+                 "The disk icon overwrites it with the current crosshair.\n\n"
+                 "The hotkey cycles through your profiles, also in games.", 5.9, T["muted"], 50,
                  int(Qt.AlignLeft) | int(Qt.AlignTop) | int(Qt.TextWordWrap))
         self.sect(p, 3.8)
         self.card(p, BOTTOM)
-        self.label(p, 78, 259, "Next profile hotkey")
-        self.hotkey_pill(p, "hotkey_next", 200, 250, c["hotkey_next"])
-        self.txt(p, 306, 246, 192, 26, "Cycles through your saved profiles, also in games.", 5.9, T["muted"], 50,
-                 int(Qt.AlignLeft) | int(Qt.AlignVCenter) | int(Qt.TextWordWrap))
+        self.hotkey_pill(p, "hotkey_next", 78, 250, c["hotkey_next"])
+        if len(profs) < MAX_PROFILES:
+            self.button(p, "pf:new", QRectF(386, 249, 112, 20), "+  New profile", 1.0)
+        else:
+            self.txt(p, 386, 249, 112, 20, "Limit reached", 6.4, T["muted"], 57, Qt.AlignCenter)
         if self.hk_err:
-            self.txt(p, 200, 268, 270, 9, self.hk_err, 5.8, T["danger"], 57)
+            self.txt(p, 78, 268, 270, 9, self.hk_err, 5.8, T["danger"], 57)
 
     def theme_tile(self, p, name, rect):
         hid = "thm:" + name
@@ -4588,7 +4622,7 @@ class MainWindow(QWidget):
     def page_customize(self, p):
         c = self.cfg
         self.sect(p, 1.5)
-        self.card(p, QRectF(LEFT.x(), LEFT.y(), LEFT.width(), 144), "Theme", "4 themes")
+        self.card(p, QRectF(LEFT.x(), LEFT.y(), LEFT.width(), 144), "Theme", "3 themes")
         for i, name in enumerate(THEMES):
             self.theme_tile(p, name, QRectF(78 + 69.5 * i, 100, 63.5, 36))
         self.sect(p, 2.5)
@@ -4668,7 +4702,7 @@ class MainWindow(QWidget):
             q = QPainter(pm)
             q.setRenderHint(QPainter.Antialiasing)
             q.scale(self.s, self.s)
-            q.translate(0, -TOP)
+            q.translate(NAVX, -TOP)
             q.setClipPath(clip)
             saved_base, n0, sl0 = self._base, len(self.hits), set(self._sl)
             self._base, self._snap = q.transform(), True
@@ -4691,7 +4725,7 @@ class MainWindow(QWidget):
         p.resetTransform()
         p.setOpacity(lt)
         p.setRenderHint(QPainter.SmoothPixmapTransform, True)
-        cx, cy = 288 * self.s, (158 - TOP) * self.s
+        cx, cy = (288 + NAVX) * self.s, (158 - TOP) * self.s
         p.translate(cx, cy)
         p.scale(k, k)
         p.translate(-cx, -cy)
@@ -4705,16 +4739,16 @@ class MainWindow(QWidget):
         self.hits, self._sl = [], {}
         self._sc = 0.0                        # боковая панель и кнопки окна не зависят от прокрутки
         p.scale(self.s, self.s)
-        p.translate(0, -TOP)
+        p.translate(NAVX, -TOP)
         clip = QPainterPath()
-        clip.addRoundedRect(WIN, 8, 8)
+        clip.addRoundedRect(MWIN, 8, 8)
         p.save()
         p.setClipPath(clip)
-        p.fillRect(WIN, T["bg_mid"])
-        p.fillRect(QRectF(WIN.left(), WIN.top(), SIDE_R - WIN.left(), WIN.height()), rgba(0, 0, 0, 48) if T["dark"] else rgba(0, 0, 0, 10))
-        p.fillRect(QRectF(SIDE_R, WIN.top(), 0.7, WIN.height()), T["line"])
+        p.fillRect(MWIN, T["bg_mid"])
+        p.fillRect(QRectF(MWIN.left(), MWIN.top(), SIDE_R - MWIN.left(), MWIN.height()), rgba(0, 0, 0, 48) if T["dark"] else rgba(0, 0, 0, 10))
+        p.fillRect(QRectF(SIDE_R, MWIN.top(), 0.7, MWIN.height()), T["line"])
         p.restore()
-        rr(p, WIN, 8, None, fade(T["text"], 0.16), 0.8)
+        rr(p, MWIN, 8, None, fade(T["text"], 0.16), 0.8)
         self._base = p.transform()
         self.draw_window_buttons(p)
         self.draw_sidebar(p)
@@ -4734,7 +4768,7 @@ class MainWindow(QWidget):
 
     # ── Мышь и клавиатура ──
     def _pt(self, e):
-        return QPointF(e.x() / self.s, e.y() / self.s + TOP)
+        return QPointF(e.x() / self.s - NAVX, e.y() / self.s + TOP)
 
     def _hit(self, pt):
         for rect, hid in reversed(self.hits):
@@ -4807,7 +4841,7 @@ class MainWindow(QWidget):
         if hid == "win:min":
             self.showMinimized()
         elif hid == "win:close":
-            self.dismiss()
+            QApplication.quit()                                  # полный выход, как «Quit» в трее
         elif kind == "nav":
             self.set_page(int(arg))
         elif kind == "dp":
@@ -4929,7 +4963,7 @@ class MainWindow(QWidget):
                 act_ = menu.addAction(name)
                 act_.setCheckable(True)
                 act_.setChecked(name == c["dp_set"])
-            chosen = menu.exec_(self.mapToGlobal(QPoint(round(344 * self.s), round((200 - self._sc - TOP) * self.s))))
+            chosen = menu.exec_(self.mapToGlobal(QPoint(round((344 + NAVX) * self.s), round((200 - self._sc - TOP) * self.s))))
             if chosen is not None:
                 c.set("dp_set", chosen.text())
         elif act == "look" and idx.isdigit():
@@ -4987,7 +5021,7 @@ class MainWindow(QWidget):
             return
         splash.end_update()
         self._set_upd_text(f"Update failed: {err}")
-        QMessageBox.warning(self, "Crosshair update", f"The update could not be installed:\n{err}\n\nThe installed version keeps working.")
+        message_dialog(self, "Crosshair update", f"The update could not be installed:\n{err}\n\nThe installed version keeps working.")
 
     def mouseReleaseEvent(self, e):
         self.drag = None
@@ -4998,15 +5032,9 @@ class MainWindow(QWidget):
         if hid and hid.startswith("pf:apply:"):
             i, profs = int(hid.split(":")[2]), self.cfg["profiles"]
             if i < len(profs):
-                dlg = QInputDialog(self, Qt.Dialog | Qt.WindowTitleHint | Qt.WindowSystemMenuHint | Qt.WindowCloseButtonHint)  # без «?»
-                dlg.setStyleSheet(dialog_qss())
-                dlg.setWindowIcon(make_tray_icon())
-                dlg.setWindowTitle("Rename profile")
-                dark_titlebar(dlg, T.get("dialog"), T.get("text"))   # заголовок в цвет темы приложения
-                dlg.setLabelText("Profile name:")
-                dlg.setTextValue(profs[i]["name"])
-                if dlg.exec_() == QDialog.Accepted:
-                    self.cfg.rename_profile(i, dlg.textValue())
+                name = input_dialog(self, "Rename profile", "Profile name:", profs[i]["name"])
+                if name is not None:
+                    self.cfg.rename_profile(i, name)
         elif hid is None and pt.y() < 34:
             self.toggle_size()                                  # двойной клик по заголовку — увеличить/вернуть
         else:
@@ -5102,7 +5130,7 @@ def install_crash_handler():
         if key not in _SEEN and len(_SEEN) < 3:          # одно окно на тип ошибки, без лавины
             _SEEN.add(key)
             try:
-                QMessageBox.critical(None, "Crosshair — error", text[-1500:] + f"\n\nLog: {LOG_PATH}")
+                message_dialog(None, "Crosshair — error", text[-1500:] + f"\n\nLog: {LOG_PATH}")
             except Exception:
                 pass
         sys.__excepthook__(exc_type, exc, tb)
@@ -5151,14 +5179,14 @@ def main():
     lock = QLockFile(os.path.join(tempfile.gettempdir(), "crosshair_overlay.lock"))
     if not lock.tryLock(100):
         if not notify_running_instance():
-            QMessageBox.information(None, "Crosshair",
+            message_dialog(None, "Crosshair",
                                     "The program is already running — look for its icon in the tray (near the clock).\n"
                                     "If you updated it, quit the old copy from the tray menu and start again.")
         sys.exit(0)
     _LOCK = lock
 
     if not QSystemTrayIcon.isSystemTrayAvailable():
-        QMessageBox.critical(None, "Crosshair", "System tray is not available.")
+        message_dialog(None, "Crosshair", "System tray is not available.")
         sys.exit(1)
 
     cfg = Config()
@@ -5222,7 +5250,7 @@ def main():
         splash.end_update()
         splash = None
         upd_text = f"Update failed: {err}"
-        QMessageBox.warning(None, "Crosshair update", f"The update could not be installed:\n{err}\n\nStarting the installed version.")
+        message_dialog(None, "Crosshair update", f"The update could not be installed:\n{err}\n\nStarting the installed version.")
     stage(0.75, "Регистрация горячих клавиш…", False)
     hotkeys = HotkeyManager()
     hotkeys.bind("hotkey", lambda: cfg.set("visible", not cfg["visible"]))

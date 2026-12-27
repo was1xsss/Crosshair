@@ -53,7 +53,7 @@ CONFIG_PATH = Path.home() / "crosshair_config.json"
 LOG_PATH = Path.home() / "crosshair_error.log"
 SERVER_NAME = "wQsCrosshairOverlay"
 BRAND = "Crosshair"
-VERSION = "v3.6"                  # единственное место с версией; сравнивается числами (v2.10 > v2.9)
+VERSION = "v3.7"                  # единственное место с версией; сравнивается числами (v2.10 > v2.9)
 
 DEFAULTS = {
     "visible": True,
@@ -1157,9 +1157,9 @@ def quit_now():
 # ───────────────────────────── Прицелы игроков ─────────────────────────────
 LIBRARY_URL = "https://crosshair-library.ishkulovkirilogpp.workers.dev"                     # адрес сервера библиотеки (https://…workers.dev); пусто — только встроенные прицелы
 LIBRARY_MESSAGES = {"not_licensed": "Only activated copies can publish. Restart Crosshair while online and try again.",
-                    "rate_limited": "You can publish up to 5 crosshairs a day.",
+                    "rate_limited": "You can have up to 3 published crosshairs.",
                     "duplicate": "This crosshair has already been published.",
-                    "queue_full": "Too many crosshairs are waiting for approval. Try again later.",
+                    "queue_full": "The library is full.",
                     "bad_request": "The server did not accept this crosshair. Check the name.",
                     "offline": "No connection to the library server."}
 SHARE_KEYS = ("shape", "size", "thickness", "gap", "center_dot")          # цвет, прозрачность и обводка остаются своими
@@ -1233,7 +1233,7 @@ def publish_dialog(parent, author):
     nick = QLineEdit(author, dlg)
     nick.setMaxLength(16)
     dlg.body.addWidget(nick)
-    dlg.add_text("Other players will see it after approval.")
+    dlg.add_text("Everyone will see it in the library.")
     dlg.add_button("Cancel", dlg.reject)
     dlg.add_button("Publish", dlg.accept, main=True)
     name.setFocus()
@@ -3720,6 +3720,10 @@ class MainWindow(QWidget):
         self._lib_pm, self._lib_key = None, None             # кэш значков библиотеки
         self.shared, self.shared_page, self.shared_pages, self.shared_time = [], 0, 1, -1e9
         self.shared_worker, self.publish_worker, self.nickname = None, None, ""
+        self.shared_again = False                            # нужно перечитать список после текущего запроса
+        self.shared_timer = QTimer(self)                     # чужие новые прицелы — без перезапуска
+        self.shared_timer.timeout.connect(self._poll_shared)
+        self.shared_timer.start(15000)
         self._scr = {}                                       # запомненная прокрутка вкладок
         self.draw_sym, self._paint_val = True, True
         self._snap, self._zoom_pm, self._zoom_hits, self._zoom_sl, self._zoom_sc = False, None, [], {}, 0.0
@@ -4329,8 +4333,16 @@ class MainWindow(QWidget):
         self.shared_worker.finished.connect(self._shared_loaded)
         self.shared_worker.start()
 
+    def _poll_shared(self):
+        if self.isVisible() and not self.isMinimized() and self.page == CROSS_PAGE:
+            self.load_shared()
+
     def _shared_loaded(self):
         w, self.shared_worker = self.shared_worker, None
+        if self.shared_again:                                # ответ устарел: спрашиваем ещё раз
+            self.shared_again = False
+            self.load_shared(0)
+            return
         if w is None or not w.result.get("ok"):
             return                                           # нет связи — остаётся то, что уже показано
         self.shared = parse_shared(w.result)
@@ -4356,8 +4368,14 @@ class MainWindow(QWidget):
         w, self.publish_worker = self.publish_worker, None
         if w is None:
             return
-        text = ("Sent. Other players will see it after approval." if w.result.get("ok")
+        text = ("Published. Your crosshair is in the library." if w.result.get("ok")
                 else LIBRARY_MESSAGES.get(w.result.get("error"), "The library server returned an error."))
+        if w.result.get("ok"):                               # показать сразу: новые — на первой странице
+            self.shared_page = 0
+            if self.shared_worker is None:
+                self.load_shared(0)
+            else:
+                self.shared_again = True
         message_dialog(self, "Publish crosshair", text)
 
     def _library_icons(self):
@@ -4400,7 +4418,7 @@ class MainWindow(QWidget):
             return
         self.sect(p, 4.0)
         lib = self.library_items()
-        if time.monotonic() - self.shared_time > 60.0:          # список обновляется не чаще раза в минуту
+        if time.monotonic() - self.shared_time > 15.0:
             self.load_shared()
         self.card(p, LIB_CARD)
         self.txt(p, 378, 295, 120, 15, "Players' crosshairs" if self.shared else "Library", 7.4, T["text"], 75,

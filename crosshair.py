@@ -53,7 +53,7 @@ CONFIG_PATH = Path.home() / "crosshair_config.json"
 LOG_PATH = Path.home() / "crosshair_error.log"
 SERVER_NAME = "wQsCrosshairOverlay"
 BRAND = "Crosshair"
-VERSION = "v3.5"                  # единственное место с версией; сравнивается числами (v2.10 > v2.9)
+VERSION = "v3.6"                  # единственное место с версией; сравнивается числами (v2.10 > v2.9)
 
 DEFAULTS = {
     "visible": True,
@@ -1152,6 +1152,92 @@ def quit_now():
     except Exception:
         pass
     os._exit(0)
+
+
+# ───────────────────────────── Прицелы игроков ─────────────────────────────
+LIBRARY_URL = "https://crosshair-library.ishkulovkirilogpp.workers.dev"                     # адрес сервера библиотеки (https://…workers.dev); пусто — только встроенные прицелы
+LIBRARY_MESSAGES = {"not_licensed": "Only activated copies can publish. Restart Crosshair while online and try again.",
+                    "rate_limited": "You can publish up to 5 crosshairs a day.",
+                    "duplicate": "This crosshair has already been published.",
+                    "queue_full": "Too many crosshairs are waiting for approval. Try again later.",
+                    "bad_request": "The server did not accept this crosshair. Check the name.",
+                    "offline": "No connection to the library server."}
+SHARE_KEYS = ("shape", "size", "thickness", "gap", "center_dot")          # цвет, прозрачность и обводка остаются своими
+
+
+def share_params(cfg):
+    keys = SHARE_KEYS + (("cells", "cell_px") if cfg["shape"] == "custom" else ())
+    return {k: copy.deepcopy(cfg[k]) for k in keys}
+
+
+def parse_shared(data):
+    """Ответ сервера — чужие данные: берём только известные настройки, прошедшие обычную проверку."""
+    items = []
+    for it in list(data.get("items", []))[:12]:
+        try:
+            name, author, raw = str(it["name"])[:16], str(it.get("author", ""))[:16], it["p"]
+            prm = {k: clean(k, raw[k]) for k in SHARE_KEYS + (("cells", "cell_px") if raw.get("shape") == "custom" else ())}
+        except (KeyError, TypeError, AttributeError, ValueError):
+            continue
+        if name and all(v is not None for v in prm.values()):
+            items.append((name, prm, author))
+    return items
+
+
+def library_request(page=0, submit=None):
+    """Список (submit=None) или публикация. Возвращает dict ответа; {'error': 'offline'} при сбое."""
+    base = LIBRARY_URL.rstrip("/")
+    try:
+        if submit is None:
+            url, body = f"{base}/v1/list?page={int(page)}", None
+        else:
+            proof = json.loads(LICENSE_CACHE.read_text(encoding="utf-8")) if LICENSE_CACHE.exists() else {}
+            body = dict(submit, device=device_id(), n=proof.get("n", ""), s=proof.get("s", ""))
+            url, body = f"{base}/v1/submit", json.dumps(body).encode()
+        try:
+            with _open(url, LICENSE_TIMEOUT, body) as r:
+                raw = r.read(262145)
+        except urllib.error.HTTPError as e:
+            raw = e.read(8193)
+        resp = json.loads(raw.decode("utf-8"))
+        return resp if isinstance(resp, dict) else {"error": "offline"}
+    except (urllib.error.URLError, OSError, ValueError, UpdateError):
+        return {"error": "offline"}
+
+
+class LibraryWorker(QThread):
+    def __init__(self, page=0, submit=None):
+        super().__init__()
+        self.page, self.submit, self.result = page, submit, {"error": "offline"}
+        _WORKERS[:] = [w for w in _WORKERS if w.isRunning()] + [self]
+
+    def run(self):
+        try:
+            self.result = library_request(self.page, self.submit)
+        except Exception:
+            self.result = {"error": "offline"}
+
+
+def clean_page(v):
+    return max(0, min(100000, v)) if isinstance(v, int) and not isinstance(v, bool) else 0
+
+
+def publish_dialog(parent, author):
+    """(название, автор) или None."""
+    dlg = AppDialog(parent, "Publish crosshair")
+    dlg.add_text("Name (up to 16 characters)")
+    name = QLineEdit(dlg)
+    name.setMaxLength(16)
+    dlg.body.addWidget(name)
+    dlg.add_text("Your nickname (optional)")
+    nick = QLineEdit(author, dlg)
+    nick.setMaxLength(16)
+    dlg.body.addWidget(nick)
+    dlg.add_text("Other players will see it after approval.")
+    dlg.add_button("Cancel", dlg.reject)
+    dlg.add_button("Publish", dlg.accept, main=True)
+    name.setFocus()
+    return (name.text().strip(), nick.text().strip()) if dlg.run() else None
 
 
 def license_gate(cfg, splash):
@@ -3307,7 +3393,7 @@ NAV_Y = (42, 69, 108, 135, 162, 201, 228, 264)   # группы: между ни
 CROSS_PAGE = 1
 DISPLAY_PAGE = 3
 MACRO_PAGE = 4
-MAX_SCROLL = 270.0                    # на сколько прокручивается вкладка Crosshair вниз
+MAX_SCROLL = 282.0                    # на сколько прокручивается вкладка Crosshair вниз
 DISPLAY_SCROLL = 62.0                 # ... и вкладка Display
 SCROLL_MAX = {CROSS_PAGE: MAX_SCROLL, DISPLAY_PAGE: DISPLAY_SCROLL}
 SAT_CARD = QRectF(68, 80, 218, 72)    # вкладка Display (до прокрутки)
@@ -3315,9 +3401,9 @@ VIB_CARD = QRectF(290, 80, 218, 72)
 FINE_CARD = QRectF(68, 158, 262, 178)
 SCENE_CARD = QRectF(334, 158, 174, 178)
 VIEW = QRectF(0, 33, DW, DH + 45)     # видимая область страницы (заголовок прокручивается вместе с содержимым)
-LIB_CARD = QRectF(68, 288, 440, 106)  # карточки в нижней части вкладки Crosshair (до прокрутки)
-DRAW_CARD = QRectF(68, 400, 440, 144)
-GX0, GY0, GCELL = 78.0, 418.0, 5.6    # сетка рисования своего прицела
+LIB_CARD = QRectF(68, 288, 440, 118)  # карточки в нижней части вкладки Crosshair (до прокрутки)
+DRAW_CARD = QRectF(68, 412, 440, 144)
+GX0, GY0, GCELL = 78.0, 430.0, 5.6    # сетка рисования своего прицела
 PAGE_INFO = (("Overview", "Everything about your crosshair at a glance"),
              ("Crosshair", "Style, color, size and effects of the overlay"),
              ("Zoom", "Magnify the center of the screen in a movable window"),
@@ -3632,6 +3718,8 @@ class MainWindow(QWidget):
         self.macro = None
         self.toast = None
         self._lib_pm, self._lib_key = None, None             # кэш значков библиотеки
+        self.shared, self.shared_page, self.shared_pages, self.shared_time = [], 0, 1, -1e9
+        self.shared_worker, self.publish_worker, self.nickname = None, None, ""
         self._scr = {}                                       # запомненная прокрутка вкладок
         self.draw_sym, self._paint_val = True, True
         self._snap, self._zoom_pm, self._zoom_hits, self._zoom_sl, self._zoom_sc = False, None, [], {}, 0.0
@@ -3973,7 +4061,7 @@ class MainWindow(QWidget):
 
     def button(self, p, hid, rect, text, sel=0.0, size=6.4):
         """Кнопка с тонкой светлой рамкой; выбранная заливается белым (как в PlexusX)."""
-        if rect.height() > 15 and not hid.startswith("zl:"):     # компактные кнопки
+        if rect.height() > 15 and not hid.startswith(("zl:", "shared:publish")):     # компактные кнопки
             rect = QRectF(rect.x(), rect.center().y() - 7, rect.width(), 14)
             size = min(size, 6.2)
         self.reg(hid, rect.x(), rect.y(), rect.width(), rect.height())
@@ -4229,15 +4317,59 @@ class MainWindow(QWidget):
             self.txt(p, 78, 268, 270, 9, self.hk_err, 5.8, T["danger"], 57)
         self.crosshair_extra(p)
 
+    def library_items(self):
+        """Что показывать в библиотеке: прицелы игроков, а пока их нет — встроенные."""
+        return self.shared or [(n, prm, "") for n, prm in LIBRARY]
+
+    def load_shared(self, page=None):
+        if not LIBRARY_URL or self.shared_worker is not None:
+            return
+        self.shared_time = time.monotonic()
+        self.shared_worker = LibraryWorker(self.shared_page if page is None else page)
+        self.shared_worker.finished.connect(self._shared_loaded)
+        self.shared_worker.start()
+
+    def _shared_loaded(self):
+        w, self.shared_worker = self.shared_worker, None
+        if w is None or not w.result.get("ok"):
+            return                                           # нет связи — остаётся то, что уже показано
+        self.shared = parse_shared(w.result)
+        self.shared_page, self.shared_pages = clean_page(w.result.get("page")), max(1, clean_page(w.result.get("pages")))
+        self._lib_key = None
+        self.update()
+
+    def publish_shared(self):
+        if not LIBRARY_URL:
+            message_dialog(self, "Publish crosshair", "The players' library is not set up in this build yet.")
+            return
+        if self.publish_worker is not None:
+            return
+        got = publish_dialog(self, self.nickname)
+        if not got or not got[0]:
+            return
+        name, self.nickname = got
+        self.publish_worker = LibraryWorker(submit={"name": name, "author": self.nickname, "p": share_params(self.cfg)})
+        self.publish_worker.finished.connect(self._published)
+        self.publish_worker.start()
+
+    def _published(self):
+        w, self.publish_worker = self.publish_worker, None
+        if w is None:
+            return
+        text = ("Sent. Other players will see it after approval." if w.result.get("ok")
+                else LIBRARY_MESSAGES.get(w.result.get("error"), "The library server returned an error."))
+        message_dialog(self, "Publish crosshair", text)
+
     def _library_icons(self):
         """Значки библиотеки одной готовой картинкой: обводка прицелов дорогая, пересчёт только при изменении вида."""
         c = self.cfg
         f = self.s * self.devicePixelRatioF()
-        active = tuple(all(c[k] == v for k, v in prm.items()) for _n, prm in LIBRARY)
-        key = (f, active, repr([c[k] for k in CROSS_KEYS if k != "cells"]), T["text"].rgba(), T["muted"].rgba())
+        lib = self.library_items()
+        active = tuple(all(c[k] == v for k, v in prm.items()) for _n, prm, _a in lib)
+        key = (f, active, repr([(n, prm) for n, prm, _a in lib]), repr([c[k] for k in CROSS_KEYS if k != "cells"]), T["text"].rgba(), T["muted"].rgba())
         if key != self._lib_key:
             items = []
-            for _name, prm in LIBRARY:
+            for _name, prm, _author in lib:
                 pc = {k: c[k] for k in CROSS_KEYS}
                 pc.update(prm)
                 items.append(pc)
@@ -4248,14 +4380,14 @@ class MainWindow(QWidget):
             q.scale(f, f)
             q.translate(-LIB_CARD.x(), -LIB_CARD.y())
             for i, pc in enumerate(items):
-                x, y = 78 + 71.2 * (i % 6), 306 + 43 * (i // 6)
+                x, y = 78 + 71.2 * (i % 6), 318 + 43 * (i // 6)
                 pc["size"], pc["gap"] = pc["size"] * 0.7, pc["gap"] * 0.7
                 if pc["shape"] == "custom":
                     pc["size"], pc["gap"] = 16, 0
                 pc["thickness"] = max(0.5, pc["thickness"] * 0.7)
                 pc["cell_px"] = min(pc["cell_px"] * 0.9, 1.8)
                 paint_crosshair(q, build_path(pc, x + 32, y + 14, 1e6), c, 0.6)
-                self.txt(q, x, y + 26, 64, 11, LIBRARY[i][0], 5.7, T["text"] if active[i] else T["muted"], 57, Qt.AlignCenter)
+                self.txt(q, x, y + 26, 64, 11, lib[i][0], 5.7, T["text"] if active[i] else T["muted"], 57, Qt.AlignCenter)
             q.end()
             self._lib_pm, self._lib_key = pm, key
         return self._lib_pm
@@ -4267,9 +4399,22 @@ class MainWindow(QWidget):
         if LIB_CARD.top() - self._sc > bottom:
             return
         self.sect(p, 4.0)
-        self.card(p, LIB_CARD, "Library", f"{len(LIBRARY)} crosshairs")
-        for i, (name, prm) in enumerate(LIBRARY):
-            x, y = 78 + 71.2 * (i % 6), 306 + 43 * (i // 6)
+        lib = self.library_items()
+        if time.monotonic() - self.shared_time > 60.0:          # список обновляется не чаще раза в минуту
+            self.load_shared()
+        self.card(p, LIB_CARD)
+        self.txt(p, 378, 295, 120, 15, "Players' crosshairs" if self.shared else "Library", 7.4, T["text"], 75,
+                 Qt.AlignVCenter | Qt.AlignRight)
+        by = next((a for i, (_n, _p, a) in enumerate(lib) if a and self.hover == f"lib:{i}"), "")
+        if by:
+            self.txt(p, 150, 296, 130, 12, f"by {by}", 5.8, T["muted"], 50, Qt.AlignVCenter | Qt.AlignLeft)
+        if self.shared_pages > 1:
+            self.button(p, "shared:prev", QRectF(290, 296, 14, 13), "\u2039", 0.0, 7.0)
+            self.txt(p, 304, 296, 28, 13, f"{self.shared_page + 1}/{self.shared_pages}", 5.6, T["muted"], 50, Qt.AlignCenter)
+            self.button(p, "shared:next", QRectF(332, 296, 14, 13), "\u203a", 0.0, 7.0)
+        self.button(p, "shared:publish", QRectF(78, 295, 64, 15), "+  Publish", 0.0, 6.2)
+        for i, (name, prm, _author) in enumerate(lib):
+            x, y = 78 + 71.2 * (i % 6), 318 + 43 * (i // 6)
             rect = QRectF(x, y, 64, 39)
             hid = f"lib:{i}"
             self.reg(hid, x, y, 64, 39)
@@ -4294,17 +4439,17 @@ class MainWindow(QWidget):
         p.setBrush(T["accent"])
         for i in self.grid_cells():
             p.drawRect(QRectF(GX0 + (i % GRID) * GCELL, GY0 + (i // GRID) * GCELL, GCELL, GCELL))
-        self.label(p, 206, 426, "Pixel size")
-        self.slider(p, "cell_px", 206, 316, 442, c["cell_px"], *RANGES["cell_px"], lambda v: c.set("cell_px", v))
-        self.toggle_row_at(p, 206, 464, "Symmetry", "tog:sym", 350)
-        self.button(p, "draw:clear", QRectF(206, 480, 68, 18), "Clear")
-        self.button(p, "draw:center", QRectF(280, 480, 68, 18), "Center dot")
-        self.txt(p, 206, 504, 150, 30, "Click or drag to draw, right-click to erase.", 5.9, T["muted"], 50,
+        self.label(p, 206, 438, "Pixel size")
+        self.slider(p, "cell_px", 206, 316, 454, c["cell_px"], *RANGES["cell_px"], lambda v: c.set("cell_px", v))
+        self.toggle_row_at(p, 206, 476, "Symmetry", "tog:sym", 350)
+        self.button(p, "draw:clear", QRectF(206, 492, 68, 18), "Clear")
+        self.button(p, "draw:center", QRectF(280, 492, 68, 18), "Center dot")
+        self.txt(p, 206, 516, 150, 30, "Click or drag to draw, right-click to erase.", 5.9, T["muted"], 50,
                  int(Qt.AlignLeft) | int(Qt.AlignTop) | int(Qt.TextWordWrap))
-        box = QRectF(376, 418, 122, 58)
+        box = QRectF(376, 430, 122, 58)
         rr(p, box, 4, None, fade(T["text"], 0.28), 0.75)
         self.crosshair_preview(p, box.center().x(), box.center().y())
-        self.txt(p, 376, 484, 124, 52, "The drawing is saved with the crosshair — store it in Profiles. Color, opacity and outline still apply.",
+        self.txt(p, 376, 496, 124, 52, "The drawing is saved with the crosshair — store it in Profiles. Color, opacity and outline still apply.",
                  5.9, T["muted"], 50, int(Qt.AlignLeft) | int(Qt.AlignTop) | int(Qt.TextWordWrap))
 
     def grid_cells(self):
@@ -4856,8 +5001,14 @@ class MainWindow(QWidget):
             key = TOGGLE_KEYS[hid]
             c.set(key, not c[key])
         elif kind == "lib":
-            if arg.isdigit() and int(arg) < len(LIBRARY):
-                c.set_many(**copy.deepcopy(LIBRARY[int(arg)][1]))
+            lib = self.library_items()
+            if arg.isdigit() and int(arg) < len(lib):
+                c.set_many(**copy.deepcopy(lib[int(arg)][1]))
+        elif hid == "shared:publish":
+            self.publish_shared()
+        elif hid in ("shared:prev", "shared:next"):
+            step = -1 if hid.endswith("prev") else 1
+            self.load_shared((self.shared_page + step) % self.shared_pages)
         elif hid == "grid:draw":
             cell = (int((pt.x() - GX0) // GCELL), int((pt.y() + self._sc - GY0) // GCELL))
             self._paint_val = (cell[1] * GRID + cell[0]) not in self.grid_cells()

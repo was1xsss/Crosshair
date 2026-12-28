@@ -11,6 +11,7 @@ Crosshair — оверлей-прицел для Windows (Python 3.10+, PyQt5).
 """
 import base64
 import copy
+import functools
 import hashlib
 import json
 import math
@@ -33,7 +34,7 @@ from pathlib import Path
 # Дробное масштабирование (125 %, 150 % ...) без округления — центр не «плывёт».
 os.environ.setdefault("QT_SCALE_FACTOR_ROUNDING_POLICY", "PassThrough")
 
-from PyQt5.QtCore import (QAbstractNativeEventFilter, QEasingCurve, QLockFile, QObject, QPoint, QPointF,
+from PyQt5.QtCore import (QAbstractNativeEventFilter, QEasingCurve, QEvent, QLockFile, QObject, QPoint, QPointF,
                           QPropertyAnimation, QRect, QRectF, QRegExp, QSize, Qt, QThread, QTimer, pyqtSignal, pyqtSlot)
 from PyQt5.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QIcon, QImage, QLinearGradient, QPainter, QPainterPath,
                          QPainterPathStroker, QPen, QPixmap, QPolygonF, QRadialGradient, QRegExpValidator,
@@ -43,7 +44,7 @@ try:
     from PyQt5 import sip
 except ImportError:                                      # старые сборки PyQt5
     import sip
-from PyQt5.QtWidgets import (QAction, QApplication, QColorDialog, QDialog, QHBoxLayout, QLabel, QLayout, QLineEdit, QMenu,
+from PyQt5.QtWidgets import (QAction, QApplication, QDialog, QHBoxLayout, QLabel, QLayout, QLineEdit, QMenu,
                              QPushButton, QSystemTrayIcon, QVBoxLayout, QWidget)
 
 IS_WIN = sys.platform == "win32"
@@ -53,7 +54,7 @@ CONFIG_PATH = Path.home() / "crosshair_config.json"
 LOG_PATH = Path.home() / "crosshair_error.log"
 SERVER_NAME = "wQsCrosshairOverlay"
 BRAND = "Crosshair"
-VERSION = "v3.7"                  # единственное место с версией; сравнивается числами (v2.10 > v2.9)
+VERSION = "v3.8"                  # единственное место с версией; сравнивается числами (v2.10 > v2.9)
 
 DEFAULTS = {
     "visible": True,
@@ -88,13 +89,14 @@ DEFAULTS = {
     "anim_speed": 100,             # скорость анимаций интерфейса и экрана загрузки, % (100 = как раньше)
     "auto_update": True,           # проверять обновления при запуске
     "toast_enabled": True,         # всплывающее уведомление при включении / выключении макроса
+    "snow": True,                  # снег в окне меню
     "toast_x": ZOOM_AUTO,          # позиция уведомления (ZOOM_AUTO — слева сверху по умолчанию)
     "toast_y": ZOOM_AUTO,
     "toast_scale": 100,            # размер уведомления, %
 }
 CROSS_KEYS = ("shape", "size", "thickness", "gap", "color", "opacity", "center_dot", "outline", "cells", "cell_px")
 GRID = 21                   # сторона сетки рисования своего прицела (нечётная — есть центральная клетка)
-BOOL_KEYS = ("visible", "center_dot", "outline", "autostart", "zoom_enabled", "zoom_smooth", "auto_update", "macro_repeat", "toast_enabled")
+BOOL_KEYS = ("visible", "center_dot", "outline", "autostart", "zoom_enabled", "zoom_smooth", "auto_update", "macro_repeat", "toast_enabled", "snow")
 MAX_PROFILES = 6
 PAGE_ANIMS = ("cascade", "fade", "slide", "zoom", "none")
 PAGE_ANIM_NAMES = ("Cascade", "Fade", "Slide", "Zoom", "None")
@@ -300,10 +302,19 @@ def apply_theme(cfg):
 
 def menu_qss():
     c = {k: css(v) for k, v in T.items() if isinstance(v, QColor)}
-    return (f"QMenu {{ background: {c['dialog']}; color: {c['text']}; border: 1px solid {c['field_border']}; "
-            f"border-radius: 0px; padding: 4px; }} QMenu::item {{ padding: 7px 22px; border-radius: 3px; }} "
+    fam = ", ".join(f'"{f}"' for f in FAMILIES)
+    return (f"QMenu {{ background: {css(T['bg_mid'])}; color: {c['text']}; border: 1px solid {css(fade(T['text'], 0.20))}; "
+            f"border-radius: 12px; padding: 6px; font-family: {fam}; font-size: 13px; font-weight: 600; }} "
+            f"QMenu::item {{ padding: 7px 24px; border-radius: 6px; }} "
             f"QMenu::item:selected {{ background: {c['accent']}; color: {c['on_accent']}; }} "
             f"QMenu::separator {{ height: 1px; background: {c['line']}; margin: 4px 8px; }}")
+
+
+def round_menu(menu):
+    """Выпадающее меню с закруглёнными углами, как само окно программы."""
+    menu.setWindowFlags(menu.windowFlags() | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
+    menu.setAttribute(Qt.WA_TranslucentBackground, True)
+    menu.setStyleSheet(menu_qss())
 
 
 def dialog_qss():
@@ -390,7 +401,7 @@ def macro_label(name):
 def clean(key, value):
     """Проверенное значение настройки или None, если значение некорректно."""
     if key in RANGES:
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value - value == 0:     # без inf и NaN
             lo, hi = RANGES[key]
             return max(lo, min(hi, int(value)))
     elif key == "shape":
@@ -481,8 +492,13 @@ class Config(QObject):
                                 value = clean("dp_" + k, item.get(k))
                                 look[k] = DP_DEFAULT[k] if value is None else value
                             data["dp_looks"].append(look)
-        except (OSError, ValueError):
+        except OSError:
             pass
+        except (ValueError, TypeError, OverflowError, RecursionError):
+            try:                                             # файл повреждён: сохраняем копию, чтобы профили не пропали
+                shutil.copy2(CONFIG_PATH, CONFIG_PATH.with_name(CONFIG_PATH.name + ".broken"))
+            except OSError:
+                pass
         return data
 
     def set(self, key, value):
@@ -1172,8 +1188,8 @@ def share_params(cfg):
 
 def parse_shared(data):
     """Ответ сервера — чужие данные: берём только известные настройки, прошедшие обычную проверку."""
-    items = []
-    for it in list(data.get("items", []))[:12]:
+    items, raw_items = [], data.get("items")
+    for it in (raw_items[:12] if isinstance(raw_items, list) else []):
         try:
             name, author, raw = str(it["name"])[:16], str(it.get("author", ""))[:16], it["p"]
             prm = {k: clean(k, raw[k]) for k in SHARE_KEYS + (("cells", "cell_px") if raw.get("shape") == "custom" else ())}
@@ -1226,11 +1242,11 @@ def publish_dialog(parent, author):
     """(название, автор) или None."""
     dlg = AppDialog(parent, "Publish crosshair")
     dlg.add_text("Name (up to 16 characters)")
-    name = QLineEdit(dlg)
+    name = QLineEdit(dlg.card)
     name.setMaxLength(16)
     dlg.body.addWidget(name)
     dlg.add_text("Your nickname (optional)")
-    nick = QLineEdit(author, dlg)
+    nick = QLineEdit(author, dlg.card)
     nick.setMaxLength(16)
     dlg.body.addWidget(nick)
     dlg.add_text("Everyone will see it in the library.")
@@ -1273,52 +1289,74 @@ def license_gate(cfg, splash):
 
 
 class AppDialog(QDialog):
-    """Окно в стиле меню: тёмный верхний бар с крестиком, матовое тело, белая главная кнопка."""
-
-    BAR = 34
+    """Всплывающее окно в стиле меню: закруглённые углы, карточка и кнопки как в самом меню.
+    Цвета берутся из темы и меняются вместе с ней, даже пока окно открыто."""
 
     def __init__(self, parent, title, width=340):
-        super().__init__(parent, Qt.Dialog | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        super().__init__(parent, Qt.Dialog | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.NoDropShadowWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setModal(True)
         self.setWindowTitle(title)
         self.setWindowIcon(make_tray_icon())
-        self.setFixedWidth(width)
+        host = parent
+        while host is not None and not hasattr(host, "theme_changed"):
+            host = host.parentWidget()
+        self._host = host
+        self.u = max(1.7, min(2.2, getattr(host, "s", 1.85)))          # тот же масштаб, что у меню
+        u = self.u
+        self._width = round(width * u / 1.85)
+        self.BAR = round(27 * u)
         self._drag = None
-        c = {k: css(v) for k, v in T.items() if isinstance(v, QColor)}
-        self.setStyleSheet(
-            f"QWidget {{ color: {c['text']}; font-size: 13px; }} "
-            f"QPushButton {{ background: transparent; border: 1px solid {css(fade(T['text'], 0.30))}; border-radius: 4px; "
-            f"padding: 6px 18px; min-width: 70px; font-weight: 600; }} "
-            f"QPushButton:hover {{ background: {css(fade(T['text'], 0.12))}; }} "
-            f"QPushButton#main {{ background: {c['accent']}; color: {c['on_accent']}; border: 1px solid {c['accent']}; }} "
-            f"QLineEdit, QSpinBox {{ background: {c['field']}; border: 1px solid {c['field_border']}; border-radius: 4px; "
-            f"padding: 5px; selection-background-color: {c['accent']}; selection-color: {c['on_accent']}; }} "
-            f"QLineEdit:focus, QSpinBox:focus {{ border: 1px solid {c['accent']}; }}")
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(16, self.BAR + 14, 16, 16)
-        outer.setSpacing(14)
+        outer.setContentsMargins(round(8 * u), self.BAR, round(8 * u), round(8 * u))
+        outer.setSpacing(round(6 * u))
         outer.setSizeConstraint(QLayout.SetFixedSize)
-        self.setMinimumWidth(width)
-        self.body = QVBoxLayout()
-        self.body.setSpacing(8)
-        outer.addLayout(self.body)
+        self.card = QWidget(self)
+        self.card.setObjectName("card")
+        self.card.setAttribute(Qt.WA_StyledBackground, True)
+        self.card.setMinimumWidth(self._width - round(16 * u))
+        self.body = QVBoxLayout(self.card)
+        self.body.setContentsMargins(round(8 * u), round(8 * u), round(8 * u), round(8 * u))
+        self.body.setSpacing(round(5 * u))
+        outer.addWidget(self.card)
         self.row = QHBoxLayout()
-        self.row.setSpacing(8)
+        self.row.setSpacing(round(5 * u))
         self.row.addStretch(1)
         outer.addLayout(self.row)
         self.x = QPushButton("\u2715", self)
-        self.x.setStyleSheet("QPushButton { border: none; padding: 0px; min-width: 0px; font-weight: 400; } "
-                             "QPushButton:hover { background: rgb(232,66,88); color: white; }")
-        self.x.setGeometry(width - 36, 6, 28, 22)
+        self.x.setObjectName("close")
+        self.x.setCursor(Qt.PointingHandCursor)
+        self.x.setGeometry(self._width - round(26 * u), round(7 * u), round(18 * u), round(13 * u))
         self.x.setAutoDefault(False)
         self.x.clicked.connect(self.reject)
-        self._width = width
+        self.restyle()
+
+    def restyle(self):
+        u = self.u
+        c = {k: css(v) for k, v in T.items() if isinstance(v, QColor)}
+        fam = ", ".join(f'"{f}"' for f in FAMILIES)
+        rad = round(3.5 * u)
+        self.setStyleSheet(
+            f"QWidget {{ color: {c['text']}; font-family: {fam}; font-size: {round(6.8 * u)}px; }} "
+            f"#card {{ background: {c['card']}; border: 1px solid {c['card_border']}; border-radius: {rad}px; }} "
+            f"QLabel {{ background: transparent; border: none; }} "
+            f"QPushButton {{ background: transparent; border: 1px solid {css(fade(T['text'], 0.30))}; border-radius: {rad}px; "
+            f"min-height: {round(14 * u)}px; padding: 0px {round(10 * u)}px; min-width: {round(34 * u)}px; font-weight: 600; }} "
+            f"QPushButton:hover {{ background: {css(fade(T['text'], 0.10))}; }} "
+            f"QPushButton#main {{ background: {c['accent']}; color: {c['on_accent']}; border: 1px solid {c['accent']}; }} "
+            f"QPushButton#close {{ border: none; padding: 0px; min-width: 0px; min-height: 0px; font-weight: 400; }} "
+            f"QPushButton#close:hover {{ background: rgb(232,66,88); color: white; }} "
+            f"QLineEdit {{ background: {c['field']}; border: 1px solid {c['field_border']}; border-radius: {rad}px; "
+            f"padding: {round(3 * u)}px {round(5 * u)}px; selection-background-color: {c['accent']}; "
+            f"selection-color: {c['on_accent']}; }} "
+            f"QLineEdit:focus {{ border: 1px solid {c['accent']}; }}")
+        self.update()
 
     def add_text(self, text):
-        lab = QLabel(text, self)
+        lab = QLabel(text, self.card)
         lab.setTextFormat(Qt.PlainText)
         lab.setWordWrap(True)
-        lab.setFixedWidth(self._width - 32)
+        lab.setFixedWidth(self._width - round(32 * self.u))
         self.body.addWidget(lab)
         return lab
 
@@ -1331,18 +1369,18 @@ class AppDialog(QDialog):
             btn.setDefault(True)
         btn.clicked.connect(slot)
         self.row.addWidget(btn)
+        self.restyle()
         return btn
 
     def paintEvent(self, _e):
         p = QPainter(self)
-        p.fillRect(self.rect(), T["dialog"])
-        p.fillRect(0, 0, self.width(), self.BAR, T["bg_top"])
+        p.setRenderHint(QPainter.Antialiasing)
+        u = self.u
+        box = QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75)
+        rr(p, box, 8 * u, T["bg_mid"], fade(T["text"], 0.20), 1.4)
         p.setPen(T["text"])
-        p.setFont(ui_font(13, 75))
-        p.drawText(QRectF(16, 0, self.width() - 60, self.BAR), Qt.AlignVCenter | Qt.AlignLeft, self.windowTitle())
-        p.setPen(QPen(fade(T["text"], 0.20), 1.0))
-        p.setBrush(Qt.NoBrush)
-        p.drawRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5))
+        p.setFont(ui_font(9.2 * u, 75))
+        p.drawText(QRectF(12 * u, 0, self.width() - 44 * u, self.BAR), int(Qt.AlignVCenter | Qt.AlignLeft), self.windowTitle())
 
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton and e.pos().y() < self.BAR:
@@ -1363,7 +1401,122 @@ class AppDialog(QDialog):
         else:
             c = QApplication.primaryScreen().availableGeometry().center()
         self.move(c.x() - self.width() // 2, c.y() - self.height() // 2)
-        return self.exec_() == QDialog.Accepted
+        host = self._host
+        if host is not None:
+            host.theme_changed.connect(self.restyle)
+        try:
+            return self.exec_() == QDialog.Accepted
+        finally:
+            if host is not None:
+                host.theme_changed.disconnect(self.restyle)
+            self.deleteLater()
+
+
+class ColorPanel(QWidget):
+    """Выбор цвета в стиле меню: поле оттенка, полоса цвета, готовые цвета и HEX."""
+    changed = pyqtSignal(str)
+    W, SV_H, HUE_Y, ROW_Y, H = 180.0, 92.0, 99.0, 116.0, 154.0
+    SWATCHES = ("#ffffff", "#f2f2f5", "#c8c8cf", "#111114", "#2b2c2f", "#ff3b4e", "#ff8a1f", "#ffd21f", "#7dff3a",
+                "#2ee66b", "#22e6d0", "#2fb4ff", "#3b6bff", "#7c5cf0", "#c04bff", "#ff4fd0", "#eeeef4", "#1e1b33")
+
+    def __init__(self, color, u, parent=None):
+        super().__init__(parent)
+        self.u, self._drag = u, None
+        self.setFixedSize(round(self.W * u), round(self.H * u))
+        self.edit = QLineEdit(self)
+        self.edit.setMaxLength(7)
+        self.edit.setAlignment(Qt.AlignCenter)
+        self.edit.setValidator(QRegExpValidator(QRegExp("#?[0-9A-Fa-f]{0,6}")))
+        self.edit.setGeometry(round((self.W - 62) * u), round(self.ROW_Y * u), round(62 * u), round(16 * u))
+        self.edit.textEdited.connect(self._typed)
+        self.h, self.s, self.v = 0.0, 0.0, 1.0
+        self.set_color(color)
+
+    def color(self):
+        return QColor.fromHsvF(self.h, self.s, self.v).name()
+
+    def set_color(self, color, keep_text=False):
+        c = QColor(color)
+        h, s, v, _a = c.getHsvF()
+        if h >= 0 and s > 0:                                 # у серого нет оттенка — полоса остаётся где была
+            self.h = h
+        self.s, self.v = s, v
+        if not keep_text:
+            self.edit.setText(c.name().upper())
+        self.update()
+
+    def _typed(self, text):
+        if len(text.lstrip("#")) == 6:
+            self.set_color("#" + text.lstrip("#"), keep_text=True)
+            self.changed.emit(self.color())
+
+    def _swatch(self, i):
+        return QRectF(i % 9 * 12.4, self.ROW_Y + 1 + (i // 9) * 18 + (i // 9), 11.0, 11.0)
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.scale(self.u, self.u)
+        sv = QRectF(0, 0, self.W, self.SV_H)
+        clip = QPainterPath()
+        clip.addRoundedRect(sv, 4, 4)
+        p.fillPath(clip, QColor.fromHsvF(self.h, 1.0, 1.0))
+        p.fillPath(clip, QBrush(hgrad(0, self.W, QColor(255, 255, 255), QColor(255, 255, 255, 0))))
+        p.fillPath(clip, QBrush(vgrad(0, self.SV_H, QColor(0, 0, 0, 0), QColor(0, 0, 0))))
+        hue = QLinearGradient(0, 0, self.W, 0)
+        for i in range(7):
+            hue.setColorAt(i / 6.0, QColor.fromHsvF(i % 6 / 6.0, 1.0, 1.0))
+        p.setPen(Qt.NoPen)
+        p.setBrush(QBrush(hue))
+        p.drawRoundedRect(QRectF(0, self.HUE_Y, self.W, 7), 3.5, 3.5)
+
+        def knob(x, y, col):
+            p.setPen(QPen(QColor(0, 0, 0, 110), 2.8))
+            p.setBrush(Qt.NoBrush)
+            p.drawEllipse(QPointF(x, y), 4.6, 4.6)
+            p.setPen(QPen(QColor(255, 255, 255), 1.5))
+            p.setBrush(QColor(col))
+            p.drawEllipse(QPointF(x, y), 4.6, 4.6)
+
+        knob(max(5.0, min(self.W - 5.0, self.s * self.W)), max(5.0, min(self.SV_H - 5.0, (1 - self.v) * self.SV_H)),
+             self.color())
+        knob(max(5.0, min(self.W - 5.0, self.h * self.W)), self.HUE_Y + 3.5, QColor.fromHsvF(self.h, 1.0, 1.0))
+        for i, col in enumerate(self.SWATCHES):
+            rect = self._swatch(i)
+            on = QColor(col).name() == self.color()
+            p.setPen(QPen(T["accent"] if on else fade(T["text"], 0.28), 1.5 if on else 0.7))
+            p.setBrush(QColor(col))
+            p.drawEllipse(rect)
+
+    def _apply(self, pos):
+        x, y = pos.x() / self.u, pos.y() / self.u
+        if self._drag == "sv":
+            self.s, self.v = max(0.0, min(1.0, x / self.W)), max(0.0, min(1.0, 1 - y / self.SV_H))
+        elif self._drag == "hue":
+            self.h = max(0.0, min(0.999, x / self.W))
+        else:
+            return
+        self.edit.setText(self.color().upper())
+        self.update()
+        self.changed.emit(self.color())
+
+    def mousePressEvent(self, e):
+        if e.button() != Qt.LeftButton:
+            return
+        x, y = e.x() / self.u, e.y() / self.u
+        for i, col in enumerate(self.SWATCHES):
+            if self._swatch(i).adjusted(-1, -1, 1, 1).contains(x, y):
+                self.set_color(col)
+                self.changed.emit(self.color())
+                return
+        self._drag = "sv" if y <= self.SV_H else "hue" if self.HUE_Y - 4 <= y <= self.HUE_Y + 11 else None
+        self._apply(e.pos())
+
+    def mouseMoveEvent(self, e):
+        self._apply(e.pos())
+
+    def mouseReleaseEvent(self, _e):
+        self._drag = None
 
 
 def confirm_dialog(parent, title, text, yes_text="Yes", no_text="No"):
@@ -1385,7 +1538,7 @@ def input_dialog(parent, title, label, value):
     """Возвращает введённую строку или None."""
     dlg = AppDialog(parent, title)
     dlg.add_text(label)
-    edit = QLineEdit(value, dlg)
+    edit = QLineEdit(value, dlg.card)
     edit.selectAll()
     dlg.body.addWidget(edit)
     dlg.add_button("Cancel", dlg.reject)
@@ -1836,6 +1989,7 @@ class MacroEngine(QObject):
         self.cfg, self.enabled, self.running = cfg, False, False
         self._stop = threading.Event()
         self._phys, self._phys_want = None, 0
+        self._thread = None
 
     @property
     def state(self):
@@ -1851,8 +2005,11 @@ class MacroEngine(QObject):
             return
         self.enabled = on
         if on:
+            if self._thread is not None:
+                self._thread.join(0.5)                      # прежний поток должен закончить уборку
             self._stop = threading.Event()                  # у каждого запуска свой флаг остановки
-            threading.Thread(target=self._loop, args=(self._stop,), name="MacroEngine", daemon=True).start()
+            self._thread = threading.Thread(target=self._loop, args=(self._stop,), name="MacroEngine", daemon=True)
+            self._thread.start()
         else:
             self._stop.set()
         self.state_changed.emit()
@@ -2312,6 +2469,7 @@ class FrameGrabber(QThread):
     def __init__(self):
         super().__init__()
         self.active, self.running = False, True
+        self.wake = threading.Event()       # пока лупа скрыта, поток спит и не тратит процессор
         self.src = (100, 100)               # размер области в физических пикселях
         self.latest, self.seq = None, 0
         self.lock = threading.Lock()
@@ -2376,12 +2534,14 @@ class FrameGrabber(QThread):
                     self.seq += 1
                 time.sleep(max(0.001, 1 / 60.0 - (time.perf_counter() - t0)))
             else:
-                time.sleep(0.03)
+                self.wake.wait()
+                self.wake.clear()
         with self.lock:
             self._free()
 
     def stop(self):
         self.running = False
+        self.wake.set()
         self.wait(800)
 
 
@@ -2475,6 +2635,7 @@ class ZoomWindow(QWidget):
         if first is not None:
             self.img = first
         self.grabber.active = True
+        self.grabber.wake.set()
         self.timer.start()
 
     def hideEvent(self, e):
@@ -2886,6 +3047,7 @@ TOP = 12.0                            # сколько верхнего поля
 WIN = QRectF(6, 6 + TOP, 508, 280 - TOP)   # тело окна
 NAVX = 20                                   # на сколько главное меню шире слева (под разделы)
 MWIN = WIN.adjusted(-NAVX, 0, 0, 0)
+HEAD = 50                                   # прозрачная полоса над главным окном под снег
 VH = DH - TOP                         # видимая высота окна в дизайн-координатах
 SIDE_R = 62.0                         # правый край боковой панели
 HEADER = QRectF(68, 34, 440, 40)      # карточка-заголовок страницы
@@ -2940,17 +3102,23 @@ def circle_path(cx, cy, r):
     return path
 
 
-def icon_home(p, cx, cy, col):
+@functools.lru_cache(maxsize=64)
+def _icon_home_path(cx, cy):
     body = QPainterPath()
     body.addPolygon(QPolygonF([QPointF(cx, cy - 6.2), QPointF(cx + 6.4, cy - 0.7), QPointF(cx + 5.2, cy - 0.7),
                                QPointF(cx + 5.2, cy + 5.6), QPointF(cx - 5.2, cy + 5.6), QPointF(cx - 5.2, cy - 0.7),
                                QPointF(cx - 6.4, cy - 0.7)]))
     door = QPainterPath()
     door.addRoundedRect(QRectF(cx - 1.7, cy + 1.2, 3.4, 5), 1.6, 1.6)
-    fill_path(p, body.subtracted(door), col)
+    return body.subtracted(door)
 
 
-def icon_gear(p, cx, cy, col):
+def icon_home(p, cx, cy, col):
+    fill_path(p, _icon_home_path(cx, cy), col)
+
+
+@functools.lru_cache(maxsize=64)
+def _icon_gear_path(cx, cy):
     path = circle_path(cx, cy, 4.5)
     tooth = QPainterPath()
     tooth.addRoundedRect(QRectF(-1.6, -6.3, 3.2, 3.6), 0.8, 0.8)
@@ -2959,15 +3127,24 @@ def icon_gear(p, cx, cy, col):
         tr.translate(cx, cy)
         tr.rotate(i * 45)
         path = path.united(tr.map(tooth))
-    fill_path(p, path.subtracted(circle_path(cx, cy, 2.0)), col)
+    return path.subtracted(circle_path(cx, cy, 2.0))
 
 
-def icon_palette(p, cx, cy, col):
+def icon_gear(p, cx, cy, col):
+    fill_path(p, _icon_gear_path(cx, cy), col)
+
+
+@functools.lru_cache(maxsize=64)
+def _icon_palette_path(cx, cy):
     path = QPainterPath()
     path.addEllipse(QPointF(cx - 0.3, cy), 6.3, 5.5)
     for dx, dy, r in ((-3.0, -1.6, 1.0), (-0.4, -3.1, 1.0), (2.7, -1.6, 1.0), (-3.6, 1.8, 1.0), (3.4, 3.2, 1.9)):
         path = path.subtracted(circle_path(cx + dx, cy + dy, r))
-    fill_path(p, path, col)
+    return path
+
+
+def icon_palette(p, cx, cy, col):
+    fill_path(p, _icon_palette_path(cx, cy), col)
 
 
 def icon_info(p, cx, cy, col):
@@ -2999,14 +3176,19 @@ def draw_close(p, cx, cy, col):
     p.drawLine(QPointF(cx + 2.8, cy - 2.8), QPointF(cx - 2.8, cy + 2.8))
 
 
-def icon_zoom(p, cx, cy, col):
+@functools.lru_cache(maxsize=64)
+def _icon_zoom_path(cx, cy):
     ring = circle_path(cx - 1.4, cy - 1.4, 4.6).subtracted(circle_path(cx - 1.4, cy - 1.4, 2.8))
     handle = QPainterPath()
     handle.addRoundedRect(QRectF(-0.95, 0, 1.9, 4.6), 0.9, 0.9)
     tr = QTransform()
     tr.translate(cx + 2.0, cy + 2.0)
     tr.rotate(-45)
-    fill_path(p, ring.united(tr.map(handle)), col)
+    return ring.united(tr.map(handle))
+
+
+def icon_zoom(p, cx, cy, col):
+    fill_path(p, _icon_zoom_path(cx, cy), col)
 
 
 ICONS = {"home": icon_home, "gear": icon_gear, "palette": icon_palette, "info": icon_info, "list": icon_list,
@@ -3071,7 +3253,8 @@ def icon_target(p, cx, cy, col):
     p.drawEllipse(QPointF(cx, cy), 1.3, 1.3)
 
 
-def icon_gamepad(p, cx, cy, col):
+@functools.lru_cache(maxsize=64)
+def _icon_gamepad_path(cx, cy):
     body = QPainterPath()
     body.addRoundedRect(QRectF(cx - 8, cy - 4.4, 16, 8.4), 4.2, 4.2)
     body = body.united(circle_path(cx - 5.4, cy + 3.0, 3.2)).united(circle_path(cx + 5.4, cy + 3.0, 3.2))
@@ -3081,7 +3264,11 @@ def icon_gamepad(p, cx, cy, col):
         body = body.subtracted(hole)
     for dx, dy in ((3.2, -1.4), (5.3, 0.4)):
         body = body.subtracted(circle_path(cx + dx, cy + dy, 0.95))
-    fill_path(p, body, col)
+    return body
+
+
+def icon_gamepad(p, cx, cy, col):
+    fill_path(p, _icon_gamepad_path(cx, cy), col)
 
 
 def icon_sparkles(p, cx, cy, col):
@@ -3386,7 +3573,7 @@ class HexEdit(QLineEdit):
 EDIT_KEYS = ("color", "custom_accent", "custom_bg", "custom_text")
 TOGGLE_KEYS = {"tog:overlay": "visible", "tog:dot": "center_dot", "tog:outline": "outline",
                "tog:zoom": "zoom_enabled", "tog:zsmooth": "zoom_smooth", "tog:upd": "auto_update", "tog:mrep": "macro_repeat",
-               "tog:toast": "toast_enabled"}
+               "tog:toast": "toast_enabled", "tog:snow": "snow"}
 NAV = (("Overview", icon_home), ("Crosshair", icon_target), ("Zoom", icon_zoom), 
        ("Display", icon_display), ("Macro", icon_macro), ("Profiles", icon_gamepad), ("Customize", icon_palette), ("More", icon_gear))
 NAV_Y = (42, 69, 108, 135, 162, 201, 228, 264)   # группы: между ними линии
@@ -3684,7 +3871,620 @@ class SplashScreen(QWidget):
         p.end()
 
 
+class Ball:
+    def __init__(self, x, y, r=3.0):
+        self.x, self.y, self.r, self.vx, self.vy = x, y, r, 0.0, 0.0
+        self.thrown, self.rest, self.roll = False, False, 0.0
+        self.lumps = [random.uniform(0.93, 1.07) for _ in range(9)]      # неровные бока, как у настоящего кома
+
+
+class Snow:
+    """Снегопад под верхней панелью и сугроб на ней. Снежок катают, таскают, бросают; три друг на друге — снеговик."""
+    STEP, MAX_H = 3.0, 8.0           # ширина столбика сугроба и наибольшая высота
+    FLAKES, MAX_BALLS = 125, 8
+    SPEED, SIZE, PILE, BALL = 0.9, 0.55, 3.0, 15.0      # скорость, размер снежинок, сугроб, предел снежка
+    MAX_R = 10.0                     # докатил до этого размера — снежок рассыпается
+
+    def __init__(self, area, bar):
+        self.area, self.bar = area, bar          # всё поле вместе с местом над окном и высота верха панели
+        self.x0, self.x1 = area.left() + 6, area.right() - 6
+        a1, a2, a3 = (random.uniform(0.0, 6.3) for _ in range(3))
+        self.cap = [max(1.6, min(7.5, 3.8 + 1.5 * math.sin(i * 0.21 + a1) + 1.1 * math.sin(i * 0.57 + a2)
+                                 + 0.5 * math.sin(i * 1.31 + a3) + random.uniform(-0.3, 0.3)))
+                    for i in range(int((self.x1 - self.x0) / self.STEP) + 1)]       # бугры и ложбинки
+        self.h = [c * random.uniform(0.8, 1.0) for c in self.cap]
+        self.flakes = [self._flake(random.uniform(bar, area.bottom())) for _ in range(self.FLAKES)]
+        self.balls, self.men, self.bits = [], [], []     # снежки, снеговики [x, низ], брызги
+        self.held, self.trail, self.off = None, [], (0.0, 0.0)
+        self.field = QRectF(area)                # где можно таскать и бросать: весь экран
+        self.bursts = []                         # недавние «взрывы» [x, y, возраст]
+        self.speed, self.size, self.max_h, self.max_r = self.SPEED, self.SIZE, self.PILE, self.BALL
+        self.wrecks = []                          # разрушенные снеговики
+        self.hats = []                            # слетевшие шляпы: летят свободно
+        self.splats = []                          # шары, расплющивающиеся в горку [x, r, прошло]
+        self.aim, self.rolling, self.crumb = (0.0, 0.0), False, 0.0
+
+    def _flake(self, y=None):
+        return [random.uniform(self.x0, self.x1), self.bar if y is None else y,      # рождается под сугробом
+                random.uniform(0.5, 1.4), random.uniform(14.0, 28.0), random.uniform(0.0, 6.3)]
+
+    def _col(self, x):
+        return max(0, min(len(self.h) - 1, int((x - self.x0) / self.STEP + 0.5)))
+
+    def surface(self, x):
+        f = max(0.0, min(len(self.h) - 1.001, (x - self.x0) / self.STEP))
+        i = int(f)
+        return self.bar - (self.h[i] + (self.h[i + 1] - self.h[i]) * (f - i))
+
+    def add(self, x, amount):
+        i = self._col(x)
+        for d, k in ((-2, 0.1), (-1, 0.2), (0, 0.4), (1, 0.2), (2, 0.1)):
+            j = i + d
+            if 0 <= j < len(self.h):
+                self.h[j] = max(self.h[j], min(self.cap[j], self.h[j] + amount * k))   # горки не срезаются
+
+    def splash(self, x, y, r):
+        self.bursts = (self.bursts + [[x, y, 0.0]])[-4:]
+        del self.bits[:-120]
+        for _ in range(min(36, int(r * 2.5))):
+            ang, v = random.uniform(0, 6.283), random.uniform(20, 90)
+            self.bits.append([x, y, math.cos(ang) * v, math.sin(ang) * v - 20, random.uniform(0.7, 1.8)])
+
+    MOUND = 18.0                     # наибольшая высота горки от упавшего снежка
+
+    def land(self, b):
+        """Шар упал на сугроб: расплющивается в гладкую горку, вверх подскакивают крошки."""
+        self.balls.remove(b)
+        self.splats.append([b.x, b.r, 0.0])
+        for _ in range(int(4 + b.r * 0.6)):
+            self.bits.append([b.x + random.uniform(-b.r, b.r), self.surface(b.x) - 1.0,
+                              random.uniform(-45, 45), random.uniform(-85, -30), random.uniform(0.6, 1.5)])
+
+    def _spread(self, dt):
+        for w in self.splats:
+            x, rad, t = w
+            frac = min(dt, 0.16 - t) / 0.16
+            w[2] = t + dt
+            half = rad * (1.4 + 1.0 * min(1.0, w[2] / 0.16))          # растекается в стороны
+            for i in range(len(self.h)):
+                d = (self.x0 + i * self.STEP - x) / half
+                if abs(d) < 1.0:
+                    add = rad * 1.05 * math.cos(d * math.pi / 2) ** 2 * frac
+                    self.h[i] = max(self.h[i], min(self.MOUND, self.h[i] + add))
+        self.splats = [w for w in self.splats if w[2] < 0.16]
+        for i, h in enumerate(self.h):                                  # горка понемногу оседает
+            if h > self.cap[i]:
+                self.h[i] = max(self.cap[i], h - 0.2 * dt)
+
+    def _strip(self, a, b):
+        """Ком прошёл от a до b: за ним остаётся тонкий слой. Возвращает, сколько снега собрано."""
+        i, j, got = self._col(a), self._col(b), 0.0
+        for k in range(i, j, 1 if j > i else -1):
+            left = max(0.8, min(self.h[k] * 0.4, self.cap[k]))
+            got += max(0.0, self.h[k] - left)
+            self.h[k] = min(self.h[k], left)
+        return got
+
+    LAG, K, DAMP, G = 0.031, 700.0, 46.0, 900.0
+
+    def _carry(self, dt):
+        """Ком в руке идёт за мышью с коротким запаздыванием и чуть проскакивает на поворотах."""
+        b = self.held
+        if b is None:
+            return
+        fl = self.field
+        n = max(1, int(dt * 240 + 0.5))
+        h = dt / n
+        for _ in range(n):
+            tx, ty = self.aim
+            above = any(o is not b and o.rest and abs(o.x - tx) < (o.r + b.r) * 0.9 and ty < o.y - o.r * 0.6
+                        for o in self.balls)             # кладём сверху на другой шар
+            self.rolling = ((self.rolling or abs(b.vy) < 220.0) and self.x0 <= tx <= self.x1 and not above and self.h[self._col(tx)] > 0.5
+                            and self.surface(tx) - b.r - 10.0 <= ty <= self.bar + 40.0
+                            and self.surface(b.x) - b.r - 12.0 <= b.y <= self.bar + 40.0)
+            k = min(1.0, h / self.LAG)
+            self.lag = (self.lag[0] + (tx - self.lag[0]) * k, self.lag[1] + (ty - self.lag[1]) * k)
+            b.vx += ((self.lag[0] - b.x) * self.K - b.vx * self.DAMP) * h
+            b.vy += ((self.lag[1] - b.y) * self.K - b.vy * self.DAMP) * h
+            old = b.x
+            b.x = max(fl.left() + b.r, min(fl.right() - b.r, b.x + b.vx * h))
+            if self.rolling:                             # катим по снегу: чем дольше, тем больше ком
+                dist = abs(b.x - old)
+                b.r += dist * 0.0175 + self._strip(old, b.x) * 0.004
+                b.roll += (b.x - old) / b.r
+                ground = (self.surface(b.x - b.r * 0.6) + self.surface(b.x) + self.surface(b.x + b.r * 0.6)) / 3.0
+                b.y += (ground - b.r + 1.0 - b.y) * min(1.0, h * 14)
+                b.vy = 0.0
+            else:
+                b.y = max(fl.top() + b.r, min(fl.bottom() - b.r, b.y + b.vy * h))
+            if b.r >= self.max_r:                        # слишком большой — разваливается
+                self.balls.remove(b)
+                self.splash(b.x, b.y, 12)
+                self.held = None
+                return
+
+    def _support(self, b, was=None):
+        """На какой высоте должен лежать низ шара и на каком шаре (или None)."""
+        a = self.area
+        if self.x0 <= b.x <= self.x1 and b.y <= self.bar:       # над панелью — на сугроб
+            floor = self.surface(b.x) + 1.0
+        elif a.left() <= b.x <= a.right() and b.y <= a.bottom():
+            floor = a.bottom()                                  # внутри меню — на дно окна
+        else:
+            floor = self.field.bottom()                         # снаружи — до низа экрана
+        on = None
+        for o in self.balls:
+            top_y = b.y if was is None else min(b.y, was)
+            if o is not b and o is not self.held and o.rest and o.y - top_y > max(o.r, b.r) * 0.6 and abs(o.x - b.x) < (o.r + b.r) * 0.75:
+                top = o.y - o.r + 1.5
+                if top < floor:
+                    floor, on = top, o
+        return floor, on
+
+    def step(self, dt):
+        for f in self.flakes:
+            f[1] += f[3] * self.speed * dt
+            f[4] += dt * 1.4
+            f[0] += math.sin(f[4]) * 4.0 * dt
+            if f[1] >= self.area.bottom():
+                f[:] = self._flake()
+        self._carry(dt)
+        self._spread(dt)
+        if random.random() < dt * 30:                   # сугроб понемногу нарастает сам
+            self.add(random.uniform(self.x0, self.x1), 1.0)
+        for w in self.bursts:
+            w[2] += dt
+        self.bursts = [w for w in self.bursts if w[2] < 1.6]
+        a, fl = self.area, self.field
+        for b in sorted(self.balls, key=lambda o: -o.y):    # нижние первыми
+            if b is self.held:
+                continue
+            if b.rest and not b.thrown:                  # уже лежит: просто следует за опорой
+                floor, on = self._support(b)
+                if floor - (b.y + b.r) <= 3.0:
+                    b.y = floor - b.r
+                    if on is not None:
+                        b.x += (on.x - b.x) * min(1.0, dt * 8)
+                    continue
+                b.rest = False
+            y0, was = b.y + b.r, b.y
+            b.vy += self.G * dt
+            b.x += b.vx * dt
+            b.y += b.vy * dt
+            if b.thrown:
+                if b.vy > 0 and self.x0 <= b.x <= self.x1 and y0 <= self.surface(b.x) + 1.0 <= b.y + b.r:
+                    self.land(b)
+                elif b.x - b.r <= fl.left() or b.x + b.r >= fl.right() or b.y + b.r >= fl.bottom():
+                    self.balls.remove(b)
+                    self.splash(b.x, b.y, b.r)
+                continue
+            b.x = max(fl.left() + b.r, min(fl.right() - b.r, b.x))
+            floor, on = self._support(b, was)
+            b.rest = b.vy > 0 and b.y + b.r >= floor
+            if b.rest:
+                if on is None and b.vy > 190.0 and self.x0 <= b.x <= self.x1 and floor <= self.bar + 1.5:
+                    self.land(b)                                # упал с высоты — шлёпнулся в горку
+                    continue
+                b.y, b.vy, b.vx = floor - b.r, 0.0, 0.0
+                if on is not None:
+                    b.x += (on.x - b.x) * min(1.0, dt * 8)      # садится ровно сверху
+                elif floor >= fl.bottom() - 0.5 and floor > a.bottom() + 1:
+                    self.balls.remove(b)                        # упал на низ экрана — разбился
+                    self.splash(b.x, b.y, b.r)
+        self._build_snowman()
+        self._hit_men()
+        self.step_wrecks(dt)
+        self.step_hats(dt)
+        for p in self.bits[:]:
+            p[3] += 260.0 * dt
+            p[0] += p[2] * dt
+            p[1] += p[3] * dt
+            p[4] -= 1.8 * dt
+            if p[4] <= 0.2 or p[1] >= fl.bottom():
+                self.bits.remove(p)
+
+    def _build_snowman(self):
+        under = {}
+        for b in self.balls:
+            if b.rest and b is not self.held:
+                on = self._support(b)[1]
+                if on is not None:
+                    under[b] = on
+        for top, mid in under.items():
+            low = under.get(mid)
+            if low is not None and low.r >= mid.r + 1.0 and mid.r >= top.r + 1.0:      # снизу большой, сверху маленький
+                for o in (top, mid, low):
+                    self.balls.remove(o)
+                self.men = (self.men + [[low.x, low.y + low.r]])[-4:]
+                self.splash(low.x, low.y - 12, 6)
+                return
+
+    def facing(self, x):
+        """Слева от середины меню смотрит вправо, справа — влево."""
+        return 1 if x < self.area.center().x() else -1
+
+    def break_man(self, man, push):
+        x, base = man
+        self.men.remove(man)
+        side = 1.0 if push >= 0 else -1.0
+        parts = []
+        def part(kind, dx, dy, size, vx, vy, ang=0.0):
+            parts.append({"k": kind, "x": x + dx, "y": base + dy, "r": size, "vx": vx, "vy": vy, "a": ang,
+                          "va": random.uniform(-6.0, 6.0), "down": False})
+        for dy, radius, vx, vy in ((-9, 9.0, 8, 0), (-22, 7.0, 28, -35), (-32.5, 5.5, 55, -70)):
+            part("ball", 0, dy, radius, side * vx + random.uniform(-8, 8), vy)
+            for _ in range(3):                                   # комки, отколовшиеся от шара
+                part("ball", random.uniform(-4, 4), dy + random.uniform(-4, 4), radius * 0.36,
+                     side * vx + random.uniform(-45, 45), vy + random.uniform(-40, 10))
+        part("arm", -9, -24, 10.0, -30 + side * 12, -60, -2.5)
+        part("arm", 9, -24, 10.0, 30 + side * 12, -60, -0.65)
+        part("nose", self.facing(x) * 4, -32, 8.0, side * 35 + self.facing(x) * 10, -55, 0.0 if self.facing(x) > 0 else 3.14)
+        self.hats = (self.hats + [{"x": x, "y": base - 40.0, "vx": side * 75.0, "vy": -125.0, "a": 0.0,
+                                   "va": side * random.uniform(4.0, 7.0), "t": 0.0, "down": False}])[-4:]
+        self.wrecks = (self.wrecks + [{"x": x, "base": base, "t": 0.0, "parts": parts, "snow": 0.0}])[-3:]
+
+    def step_wrecks(self, dt):
+        for w in self.wrecks:
+            w["t"] += dt
+            for q in w["parts"]:
+                if q["down"]:
+                    continue
+                q["vy"] += 260.0 * dt
+                q["x"] += q["vx"] * dt
+                q["y"] += q["vy"] * dt
+                q["x"] = max(w["x"] - 50, min(w["x"] + 50, q["x"]))
+                if q["k"] != "ball":                              # руки, нос и шляпа опускаются на свои места в кучке
+                    goal = (-11.0 if q["vx"] < 0 else 11.0) if q["k"] == "arm" else 1.0
+                    q["x"] += (w["x"] + goal - q["x"]) * min(1.0, dt * 3.5)
+                    q["a"] += q["va"] * dt
+                low = w["base"] - (q["r"] * 0.55 if q["k"] == "ball" else 4.0)
+                if q["vy"] > 0 and q["y"] >= low:
+                    q["y"], q["down"] = low, True
+                    if q["k"] == "ball":
+                        w["snow"] += q["r"]
+                    elif q["k"] == "arm":                         # палочка торчит вверх из кучки
+                        q["a"] = random.uniform(-2.3, -1.85) if q["x"] < w["x"] else random.uniform(-1.3, -0.85)
+                    else:
+                        q["a"] = -1.05 if math.cos(q["a"]) > 0 else -2.1
+        self.wrecks = [w for w in self.wrecks if w["t"] < 11.0]
+
+    def step_hats(self, dt):
+        a, fl = self.area, self.field
+        for h in self.hats:
+            if h["down"]:
+                h["t"] += dt
+                if h["on_bar"]:                               # лежит на сугробе и оседает вместе с ним
+                    h["y"] = self.surface(h["x"]) - 1.6
+                continue
+            was = h["y"]
+            h["vy"] += 300.0 * dt
+            h["x"] += h["vx"] * dt
+            h["y"] += h["vy"] * dt
+            h["a"] += h["va"] * dt
+            bar = self.x0 <= h["x"] <= self.x1 and was <= self.surface(h["x"]) - 1.0 <= h["y"]
+            floor = a.bottom() if a.left() <= h["x"] <= a.right() and was <= a.bottom() else fl.bottom()
+            if h["vy"] > 0 and (bar or h["y"] >= floor - 1.6):
+                h["y"] = (self.surface(h["x"]) if bar else floor) - 1.6
+                h["down"], h["on_bar"], h["a"] = True, bar, 0.28
+        self.hats = [h for h in self.hats if h["t"] < 8.0 and fl.left() - 20 < h["x"] < fl.right() + 20]
+
+    def paint_hat(self, p, h, dark):
+        p.save()
+        p.setOpacity(p.opacity() * max(0.0, min(1.0, (8.0 - h["t"]) / 2.0)))     # в конце плавно тает
+        p.translate(h["x"], h["y"])
+        p.rotate(math.degrees(h["a"]))
+        p.setPen(Qt.NoPen)
+        p.setBrush(dark)
+        p.drawRect(QRectF(-5.5, 0.0, 11, 1.6))
+        p.drawRect(QRectF(-3.5, -5.0, 7, 5.5))
+        p.restore()
+
+    def paint_wrecks(self, p, white, shade, dark):
+        for w in self.wrecks:
+            melt = max(0.0, min(1.0, (w["t"] - 5.0) / 5.5))       # с 5-й секунды кучка тает
+            grown = min(1.0, w["snow"] / 20.0)
+            height, half = 11.0 * grown * (1.0 - melt), 12.0 + 8.0 * grown + 4.0 * melt
+            sink = 16.0 * melt
+            p.save()
+            p.setClipRect(QRectF(w["x"] - 60, w["base"] - 60, 120, 61), Qt.IntersectClip)    # ниже снега не видно
+            for q in w["parts"]:
+                if q["k"] == "ball":
+                    continue
+                y = q["y"]
+                if q["down"]:                        # конец палочки и морковки — на 2.5 ниже поверхности кучки
+                    here = 1.06 * height * math.sqrt(max(0.0, 1.0 - ((q["x"] - w["x"]) / half) ** 2))
+                    y = w["base"] + sink + 1.0 - here
+                p.save()
+                p.translate(q["x"], y)
+                p.rotate(math.degrees(q["a"]))
+                if q["k"] == "arm":
+                    p.setPen(QPen(QColor(120, 84, 56), 1.2, Qt.SolidLine, Qt.RoundCap))
+                    p.drawLine(QPointF(-3, 0), QPointF(9, 0))
+                    p.drawLine(QPointF(5, 0), QPointF(8, -3.5))
+                else:
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(QColor(240, 130, 40))
+                    p.drawPolygon(QPolygonF([QPointF(0, -1.4), QPointF(8, 0.2), QPointF(0, 1.4)]))
+                p.restore()
+            if height > 0.3:                                      # снежная кучка поверх концов палочек
+                x, base = w["x"], w["base"]
+                mound = QPainterPath(QPointF(x - half, base + 1))
+                mound.cubicTo(QPointF(x - half * 0.7, base - height * 0.9), QPointF(x - half * 0.35, base - height * 1.25), QPointF(x, base - height))
+                mound.cubicTo(QPointF(x + half * 0.4, base - height * 1.3), QPointF(x + half * 0.75, base - height * 0.7), QPointF(x + half, base + 1))
+                mound.closeSubpath()
+                p.setPen(Qt.NoPen)
+                p.setBrush(white)
+                p.drawPath(mound)
+            for q in w["parts"]:
+                if q["k"] == "ball" and not q["down"]:
+                    p.setPen(QPen(shade, 0.7))
+                    p.setBrush(white)
+                    p.drawEllipse(QPointF(q["x"], q["y"]), q["r"], q["r"])
+            p.restore()
+
+    def _hit_men(self):
+        for b in self.balls[:]:
+            if b is self.held or b.rest or math.hypot(b.vx, b.vy) < 90.0:
+                continue
+            for m in self.men:
+                if abs(b.x - m[0]) <= 8 + b.r and m[1] - 40 - b.r <= b.y <= m[1] - 2:
+                    self.balls.remove(b)
+                    self.splash(b.x, b.y, b.r)
+                    self.break_man(m, b.vx)
+                    return
+
+    # ── мышь ──
+    def _ball_at(self, pt):
+        for b in reversed(self.balls):
+            if not b.thrown and math.hypot(pt.x() - b.x, pt.y() - b.y) <= b.r + 2.5:
+                return b
+        return None
+
+    def _on_pile(self, pt):
+        return (self.x0 <= pt.x() <= self.x1 and self.h[self._col(pt.x())] > 1.0
+                and self.surface(pt.x()) - 3.0 <= pt.y() <= self.bar + 2.0)
+
+    def over(self, pt):
+        return bool(self._ball_at(pt) or self._on_pile(pt))
+
+    def grab(self, pt):
+        b = self._ball_at(pt)
+        if b is None:
+            if not self._on_pile(pt):
+                return False
+            i = self._col(pt.x())
+            extra = self.h[i] - self.cap[i]
+            rad = min(8.0, 3.0 + extra * 0.5) if extra > 2.0 else 3.0
+            b = Ball(pt.x(), self.surface(pt.x()) - rad + 1.0, rad)
+            if extra > 2.0:                              # зачерпнули из горки
+                for j in range(len(self.h)):
+                    d = (j - i) * self.STEP / (rad * 2.2)
+                    if abs(d) < 1.0 and self.h[j] > 1.5:
+                        self.h[j] -= (self.h[j] - 1.5) * 0.85 * math.cos(d * math.pi / 2) ** 2
+            self.balls.append(b)
+            if len(self.balls) > self.MAX_BALLS:
+                self.balls.pop(0)
+        b.thrown, b.rest, b.vx, b.vy = False, False, 0.0, 0.0
+        self.held, self.off = b, (0.0, 0.0)           # ком притягивается центром к курсору
+        self.lag = (b.x, b.y)
+        self.aim, self.rolling, self.crumb = (b.x, b.y), False, 0.0
+        return True
+
+    def drag(self, pt):
+        a, b = self.field, self.held
+        self.aim = (max(a.left() + b.r, min(a.right() - b.r, pt.x() + self.off[0])),
+                    max(a.top() + b.r, min(a.bottom() - b.r, pt.y() + self.off[1])))
+
+    def release(self):
+        b = self.held
+        if b is None:
+            return
+        speed = math.hypot(b.vx, b.vy)                   # летит с той скоростью, что набрал на резинке
+        if self.rolling and speed < 450.0:
+            b.vx, b.vy = 0.0, 0.0                        # докатил и отпустил — лежит
+        elif speed > 350.0:
+            b.thrown = True
+            k = min(1.0, 650.0 / speed)
+            b.vx, b.vy = b.vx * k, b.vy * k
+        elif speed < 90.0:
+            b.vx, b.vy = 0.0, 0.0                        # положили спокойно — падает ровно вниз
+        self.held, self.rolling = None, False
+
+    # ── рисование ──
+    _pile_key, _pile_path = None, None
+
+    def _pile(self):
+        """Контур сугроба пересчитывается, только когда меняются высоты."""
+        key = tuple(self.h)
+        if key == self._pile_key:
+            return self._pile_path
+        pile = QPainterPath(QPointF(self.x0 - 3, self.bar + 0.8))
+        pts = [(self.x0 + i * self.STEP, self.bar - h) for i, h in enumerate(self.h)]
+        pile.lineTo(pts[0][0], pts[0][1])
+        for (x1, y1), (x2, y2) in zip(pts, pts[1:]):
+            pile.quadTo(QPointF(x1, y1), QPointF((x1 + x2) / 2, (y1 + y2) / 2))
+        pile.lineTo(pts[-1][0], pts[-1][1])
+        pile.lineTo(self.x1 + 3, self.bar + 0.8)
+        pile.closeSubpath()
+        self._pile_key, self._pile_path = key, pile
+        return pile
+
+    def paint(self, p, skip=None):
+        white = QColor(232, 232, 232) if T["dark"] else QColor(214, 228, 246)
+        shade, dark = QColor(208, 210, 214), QColor(40, 44, 52)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        groups = ([], [], [])
+        for x, y, rad, _v, _ph in self.flakes:
+            groups[min(2, int((rad - 0.5) * 3.34))].append(QPointF(x, y))
+        for rad, pts in zip((0.65, 0.95, 1.25), groups):
+            if pts:
+                p.setPen(QPen(fade(white, 0.7), 2 * rad * self.size, Qt.SolidLine, Qt.RoundCap))
+                p.drawPoints(QPolygonF(pts))
+        p.setPen(Qt.NoPen)
+        p.setBrush(white)
+        p.setPen(Qt.NoPen)
+        p.drawPath(self._pile())
+
+        self.paint_loose(p, white, shade, dark, [b for b in self.balls if b is not skip])
+
+    def paint_ball(self, p, b, white=None):
+        white = white or (QColor(232, 232, 232) if T["dark"] else QColor(214, 228, 246))
+        p.setRenderHint(QPainter.Antialiasing)
+        n = len(b.lumps)
+        pts = [QPointF(b.x + math.cos(b.roll + 6.2832 * i / n) * b.r * k,
+                       b.y + math.sin(b.roll + 6.2832 * i / n) * b.r * k) for i, k in enumerate(b.lumps)]
+        mids = [(pts[i] + pts[(i + 1) % n]) / 2 for i in range(n)]
+        path = QPainterPath(mids[-1])
+        for i in range(n):
+            path.quadTo(pts[i], mids[i])
+        light = QRadialGradient(QPointF(b.x - b.r * 0.35, b.y - b.r * 0.35), b.r * 1.7)
+        light.setColorAt(0.0, white)
+        light.setColorAt(0.55, white)
+        light.setColorAt(1.0, white.darker(112))
+        p.setPen(Qt.NoPen)
+        p.setBrush(light)
+        p.drawPath(path)
+
+    def paint_loose(self, p, white=None, shade=None, dark=None, balls=None):
+        """Всё, что может вылететь за меню: снеговики, снежки, брызги."""
+        white = white or (QColor(232, 232, 232) if T["dark"] else QColor(214, 228, 246))
+        shade, dark = shade or QColor(208, 210, 214), dark or QColor(40, 44, 52)
+        p.setRenderHint(QPainter.Antialiasing)
+
+        def ball(x, y, r):
+            p.setPen(QPen(shade, 0.7))
+            p.setBrush(white)
+            p.drawEllipse(QPointF(x, y), r, r)
+
+        self.paint_wrecks(p, white, shade, dark)
+        for h in self.hats:
+            self.paint_hat(p, h, dark)
+        for x, base in self.men:
+            face = self.facing(x)
+            y1, y2, y3 = base - 9, base - 22, base - 32.5
+            p.setPen(QPen(QColor(120, 84, 56), 1.1, Qt.SolidLine, Qt.RoundCap))
+            for d in (-1, 1):                              # руки-веточки
+                p.drawLine(QPointF(x + d * 6, y2), QPointF(x + d * 15, y2 - 6))
+                p.drawLine(QPointF(x + d * 11.5, y2 - 3.7), QPointF(x + d * 12, y2 - 8))
+            ball(x, y1, 9.0)
+            ball(x, y2, 7.0)
+            ball(x, y3, 5.5)
+            p.setPen(Qt.NoPen)
+            p.setBrush(dark)
+            for ex, ey in ((-2.0, y3 - 1.5), (2.0, y3 - 1.5), (0, y2 - 2), (0, y2 + 2)):
+                p.drawEllipse(QPointF(x + ex + (face * 1.3 if ey < y2 - 5 else 0), ey), 0.8, 0.8)
+            p.drawRect(QRectF(x - 5.5, y3 - 6.0, 11, 1.6))
+            p.drawRect(QRectF(x - 3.5, y3 - 11.0, 7, 5.5))
+            p.setBrush(QColor(240, 130, 40))               # нос-морковка
+            nose = QPainterPath(QPointF(x, y3))
+            nose.lineTo(x + face * 8, y3 + 1.6)
+            nose.lineTo(x, y3 + 2.4)
+            nose.closeSubpath()
+            p.drawPath(nose)
+            p.setBrush(QColor(214, 70, 70))                # шарф
+            p.drawRoundedRect(QRectF(x - 5, y3 + 4.2, 10, 2.4), 1, 1)
+        for b in (self.balls if balls is None else balls):
+            self.paint_ball(p, b, white)
+        p.setPen(Qt.NoPen)
+        p.setBrush(white)
+        for x, y, _vx, _vy, rad in self.bits:
+            p.drawEllipse(QPointF(x, y), rad, rad)
+
+
+class SnowOverlay(QWidget):
+    """Прозрачный слой на весь экран: ком в руке и всё, что вылетело за меню. Мышь проходит насквозь.
+    Само окно стоит на месте, перерисовываются только маленькие участки вокруг снега."""
+
+    def __init__(self, owner):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool |
+                         Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus)
+        for attr in (Qt.WA_TranslucentBackground, Qt.WA_ShowWithoutActivating, Qt.WA_TransparentForMouseEvents):
+            self.setAttribute(attr, True)
+        self.owner, self.dirty, self.idle = owner, QRegion(), 0.0
+
+    def _origin(self):
+        return self.mapFromGlobal(self.owner.mapToGlobal(QPoint(0, 0)))
+
+    def sync(self, dt):
+        o = self.owner
+        sn, s, at = o.snow, o.s, None
+        menu = QRectF(-NAVX, TOP - HEAD, o.width() / s, o.height() / s)
+        things = [(b.x, b.y, b.r + 3) for b in sn.balls
+                  if b is sn.held or not menu.contains(QRectF(b.x - b.r, b.y - b.r, 2 * b.r, 2 * b.r))]
+        things += [(q[0], q[1], q[4] + 2) for q in sn.bits if not menu.contains(QPointF(q[0], q[1]))]
+        things += [(h["x"], h["y"], 9.0) for h in sn.hats if not menu.contains(QRectF(h["x"] - 7, h["y"] - 7, 14, 14))]
+        if not things:
+            self.idle += dt
+            if self.isVisible():
+                if not self.dirty.isEmpty():
+                    self.update(self.dirty)
+                    self.dirty = QRegion()
+                elif self.idle > 1.0:
+                    self.hide()
+            return
+        self.idle = 0.0
+        focus = sn.held or None
+        x, y = (focus.x, focus.y) if focus else things[0][:2]
+        screen = QApplication.screenAt(o.to_screen(x, y)) or QApplication.primaryScreen()
+        area = screen.geometry().adjusted(0, 0, 0, -1)       # на 1 px меньше экрана: не «полноэкранное» окно
+        if self.geometry() != area:
+            self.setGeometry(area)
+        if not self.isVisible():
+            self.show()
+        origin = self._origin()
+        now = QRegion()
+        for x, y, half in things:
+            now += QRectF(origin.x() + (x + NAVX - half) * s, origin.y() + (y - TOP + HEAD - half) * s,
+                          2 * half * s, 2 * half * s).toAlignedRect()
+        self.update(now + self.dirty)
+        self.dirty = now
+
+    def paintEvent(self, e):
+        o = self.owner
+        sn, origin = o.snow, self._origin()
+        p = QPainter(self)
+        p.setClipRegion(e.region())
+        outside = e.region().subtracted(QRegion(QRect(origin, o.size())))      # внутри меню это рисует само меню
+        p.translate(origin)
+        p.scale(o.s, o.s)
+        p.translate(NAVX, HEAD - TOP)
+        p.save()
+        p.resetTransform()
+        p.setClipRegion(outside)
+        p.translate(origin)
+        p.scale(o.s, o.s)
+        p.translate(NAVX, HEAD - TOP)
+        sn.paint_loose(p, balls=[b for b in sn.balls if b is not sn.held])
+        p.restore()
+        if sn.held:
+            sn.paint_ball(p, sn.held)
+
+
 class MainWindow(QWidget):
+    _ui_pm, _dirty = None, True      # готовая картинка меню: пока идёт только снег, она не перерисовывается
+
+    def update(self, *args):
+        self._dirty = True
+        super().update(*args)
+
+    def paintEvent(self, _e):
+        dpr = self.devicePixelRatioF()
+        size = self.size() * dpr
+        if self._dirty or self._ui_pm is None or self._ui_pm.size() != size:
+            self._ui_pm = QPixmap(size)
+            self._ui_pm.setDevicePixelRatio(dpr)
+            self._ui_pm.fill(Qt.transparent)
+            p = QPainter(self._ui_pm)
+            self._render(p)
+            p.end()
+            self._dirty = False
+        q = QPainter(self)
+        q.drawPixmap(0, 0, self._ui_pm)
+        if self.cfg["snow"]:
+            q.scale(self.s, self.s)
+            q.translate(NAVX, HEAD - TOP)
+            self.snow.paint(q, self.snow.held if self.snow_over.isVisible() else None)
     theme_changed = pyqtSignal()
     page_changed = pyqtSignal()
 
@@ -3697,9 +4497,9 @@ class MainWindow(QWidget):
         self.setWindowTitle(BRAND)
 
         avail = QApplication.primaryScreen().availableGeometry()
-        self.base_s = min(2.0, avail.width() * 0.8 / (DW + NAVX), avail.height() * 0.8 / VH)
+        self.base_s = min(2.0, avail.width() * 0.8 / (DW + NAVX), avail.height() * 0.8 / (VH + HEAD))
         self.s, self.zoomed = self.base_s, False
-        self.setFixedSize(round((DW + NAVX) * self.s), round(VH * self.s))
+        self.setFixedSize(round((DW + NAVX) * self.s), round((VH + HEAD) * self.s))
 
         self.page = 1
         self.hits, self.hover, self.drag, self._sl = [], None, None, {}
@@ -3724,6 +4524,13 @@ class MainWindow(QWidget):
         self.shared_timer = QTimer(self)                     # чужие новые прицелы — без перезапуска
         self.shared_timer.timeout.connect(self._poll_shared)
         self.shared_timer.start(15000)
+        self.snow = Snow(MWIN.adjusted(0, -HEAD, 0, -1), MWIN.top() + 0.5)
+        self.snow_timer = QTimer(self)
+        self.snow_timer.setTimerType(Qt.PreciseTimer)        # обычный таймер Windows даёт рывки
+        self.snow_timer.timeout.connect(self._snow_tick)
+        self.snow_over = SnowOverlay(self)
+        self._snow_last = time.perf_counter()                # обычные часы Windows тикают по 16 мс — отсюда рывки
+        self._snow_drawn = 0.0
         self._scr = {}                                       # запомненная прокрутка вкладок
         self.draw_sym, self._paint_val = True, True
         self._snap, self._zoom_pm, self._zoom_hits, self._zoom_sl, self._zoom_sc = False, None, [], {}, 0.0
@@ -3772,7 +4579,7 @@ class MainWindow(QWidget):
         c = self.cfg
         d = {"tog:overlay": c["visible"], "tog:dot": c["center_dot"], "tog:outline": c["outline"],
              "tog:auto": c["autostart"], "tog:zoom": c["zoom_enabled"], "tog:zsmooth": c["zoom_smooth"],
-             "tog:sym": self.draw_sym, "tog:upd": c["auto_update"], "tog:mrep": c["macro_repeat"], "tog:toast": c["toast_enabled"],
+             "tog:sym": self.draw_sym, "tog:upd": c["auto_update"], "tog:mrep": c["macro_repeat"], "tog:toast": c["toast_enabled"], "tog:snow": c["snow"],
              "dp:cmp": bool(self.display and self.display.bypass)}
         for m in MACRO_MODES:
             d[f"mac:mode:{m}"] = c["macro_mode"] == m
@@ -3835,7 +4642,7 @@ class MainWindow(QWidget):
         edit, s = self.edits[key], self.s
         edit.setFont(ui_font(7.0 * s, 57))
         edit.setStyleSheet(self._edit_qss())
-        edit.setGeometry(round((rect.x() + NAVX) * s), round((rect.y() - self._sc - TOP) * s), round(rect.width() * s), round(rect.height() * s))
+        edit.setGeometry(round((rect.x() + NAVX) * s), round((rect.y() - self._sc - TOP + HEAD) * s), round(rect.width() * s), round(rect.height() * s))
         edit.setText(self.color_get(key).upper())
         edit.show()
         edit.setFocus()
@@ -3869,7 +4676,7 @@ class MainWindow(QWidget):
     def set_scale(self, s):
         self.s = s
         self._zoom_pm = None
-        self.setFixedSize(round((DW + NAVX) * s), round(VH * s))
+        self.setFixedSize(round((DW + NAVX) * s), round((VH + HEAD) * s))
         self.end_edit()
         self.update()
 
@@ -3889,7 +4696,7 @@ class MainWindow(QWidget):
 
     def toggle_size(self):
         avail = QApplication.primaryScreen().availableGeometry()
-        target = self.base_s if self.zoomed else max(self.base_s, min(avail.width() * 0.94 / (DW + NAVX), avail.height() * 0.94 / VH))
+        target = self.base_s if self.zoomed else max(self.base_s, min(avail.width() * 0.94 / (DW + NAVX), avail.height() * 0.94 / (VH + HEAD)))
         self.zoomed = not self.zoomed
         center = self.frameGeometry().center()
         self.set_scale(target)
@@ -3951,16 +4758,16 @@ class MainWindow(QWidget):
 
     # ── Диалоги цвета и пипетка ──
     def pick_color(self, initial, apply):
-        dlg = AppDialog(self, "Choose color", 560)
-        picker = QColorDialog(QColor(initial))
-        picker.setWindowFlags(Qt.Widget)
-        picker.setOptions(QColorDialog.DontUseNativeDialog | QColorDialog.NoButtons)
-        picker.currentColorChanged.connect(lambda c: apply(c.name()))
-        dlg.body.addWidget(picker)
+        theme = self.cfg["theme"]
+        dlg = AppDialog(self, "Choose color", 372)
+        picker = ColorPanel(initial, dlg.u, dlg.card)
+        picker.changed.connect(apply)
+        dlg.body.addWidget(picker, 0, Qt.AlignHCenter)
         dlg.add_button("Cancel", dlg.reject)
         dlg.add_button("Apply", dlg.accept, main=True)
         if not dlg.run():
             apply(QColor(initial).name())
+            self.cfg.set("theme", theme)
 
     def start_eyedropper(self, apply):
         self._pick_apply = apply
@@ -4333,6 +5140,60 @@ class MainWindow(QWidget):
         self.shared_worker.finished.connect(self._shared_loaded)
         self.shared_worker.start()
 
+    def to_screen(self, x, y):
+        return self.mapToGlobal(QPoint(round((x + NAVX) * self.s), round((y - TOP + HEAD) * self.s)))
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self._snow_wake()
+
+    def hideEvent(self, e):
+        self._snow_sleep()
+        super().hideEvent(e)
+
+    def changeEvent(self, e):
+        super().changeEvent(e)
+        if e.type() == QEvent.WindowStateChange:
+            self._snow_sleep() if self.isMinimized() else self._snow_wake()
+
+    def _snow_wake(self):
+        if self.isVisible() and not self.isMinimized() and not self.snow_timer.isActive():
+            self._snow_last = time.perf_counter()
+            self.snow_timer.start(33)
+
+    def _snow_sleep(self):
+        self.snow_timer.stop()
+        self.snow.held = None
+        self.snow_over.hide()
+
+    def _snow_field(self):
+        g, o = QApplication.primaryScreen().virtualGeometry(), self.mapToGlobal(QPoint(0, 0))
+        self.snow.field = QRectF((g.left() - o.x()) / self.s - NAVX, (g.top() - o.y()) / self.s + TOP - HEAD,
+                                 g.width() / self.s, g.height() / self.s)
+
+    def _snow_tick(self):
+        # считаем и рисуем только пока меню открыто и активно — в игре снег не тратит процессор
+        now = time.perf_counter()
+        dt, self._snow_last = min(0.08, now - self._snow_last), now
+        sn = self.snow
+        if not (self.cfg["snow"] and self.isVisible() and not self.isMinimized()):
+            sn.held = None
+            self.snow_over.hide()
+            return
+        moving = bool(sn.held or sn.bits or sn.bursts or sn.splats or any(not b.rest for b in sn.balls))
+        moving = moving or any(w["t"] < 1.5 for w in sn.wrecks) or any(not h["down"] for h in sn.hats)
+        screen = QApplication.primaryScreen()
+        fast = 8 if screen.refreshRate() >= 100 else 16      # на мониторах 120–240 Гц ком идёт 125 кадров
+        if self.snow_timer.interval() != (fast if moving else 33):
+            self.snow_timer.setInterval(fast if moving else 33)
+        if moving or self.isActiveWindow():
+            self._snow_field()
+            sn.step(dt)
+            self.snow_over.sync(dt)
+            if now - self._snow_drawn >= 0.014 or not sn.held:
+                self._snow_drawn = now
+                QWidget.update(self)                         # само меню не перерисовываем
+
     def _poll_shared(self):
         if self.isVisible() and not self.isMinimized() and self.page == CROSS_PAGE:
             self.load_shared()
@@ -4369,7 +5230,7 @@ class MainWindow(QWidget):
         if w is None:
             return
         text = ("Published. Your crosshair is in the library." if w.result.get("ok")
-                else LIBRARY_MESSAGES.get(w.result.get("error"), "The library server returned an error."))
+                else LIBRARY_MESSAGES.get(str(w.result.get("error")), "The library server returned an error."))
         if w.result.get("ok"):                               # показать сразу: новые — на первой странице
             self.shared_page = 0
             if self.shared_worker is None:
@@ -4520,7 +5381,7 @@ class MainWindow(QWidget):
         clip.addRoundedRect(rect, 3, 3)
         hz = rect.y() + rect.height() * 0.55
         p.save()
-        p.setClipPath(clip)
+        p.setClipPath(clip, Qt.IntersectClip)
         p.fillRect(QRectF(rect.x(), rect.y(), rect.width(), hz - rect.y()), QBrush(vgrad(rect.y(), hz, top, mid)))
         p.fillRect(QRectF(rect.x(), hz, rect.width(), rect.bottom() - hz), QBrush(vgrad(hz, rect.bottom(), g0, g1)))
         if scene == "forest":
@@ -4770,7 +5631,7 @@ class MainWindow(QWidget):
         clip = QPainterPath()
         clip.addRoundedRect(r, 4, 4)
         p.save()
-        p.setClipPath(clip)
+        p.setClipPath(clip, Qt.IntersectClip)
         p.fillRect(r, th["bg_mid"])
         p.fillRect(QRectF(r.x(), r.y(), 12, r.height()), rgba(0, 0, 0, 50) if th["dark"] else rgba(0, 0, 0, 14))
         rr(p, QRectF(r.x() + 16, r.y() + 5, r.width() - 21, r.height() - 10), 3, th["card"], th["card_border"], 0.4)
@@ -4804,6 +5665,7 @@ class MainWindow(QWidget):
         rr(p, QRectF(r.x() + 25, r.y() + 18, r.width() - 36, 3), 1.5, T["track"])
         rr(p, QRectF(r.x() + 25, r.y() + 18, (r.width() - 36) * 0.6, 3), 1.5, T["accent"])
         rr(p, QRectF(r.x() + 25, r.y() + 25, 38, 9), 3, T["accent"])
+        self.toggle_row_at(p, 376, 166, "Snow", "tog:snow", 498)
         self.button(p, "reset:theme", QRectF(376, 196, 122, 22), "Reset theme")
         self.sect(p, 3.8)
         self.card(p, QRectF(BOTTOM.x(), 230, BOTTOM.width(), 50))
@@ -4865,7 +5727,7 @@ class MainWindow(QWidget):
             q = QPainter(pm)
             q.setRenderHint(QPainter.Antialiasing)
             q.scale(self.s, self.s)
-            q.translate(NAVX, -TOP)
+            q.translate(NAVX, HEAD - TOP)
             q.setClipPath(clip)
             saved_base, n0, sl0 = self._base, len(self.hits), set(self._sl)
             self._base, self._snap = q.transform(), True
@@ -4888,7 +5750,7 @@ class MainWindow(QWidget):
         p.resetTransform()
         p.setOpacity(lt)
         p.setRenderHint(QPainter.SmoothPixmapTransform, True)
-        cx, cy = (288 + NAVX) * self.s, (158 - TOP) * self.s
+        cx, cy = (288 + NAVX) * self.s, (158 - TOP + HEAD) * self.s
         p.translate(cx, cy)
         p.scale(k, k)
         p.translate(-cx, -cy)
@@ -4896,13 +5758,12 @@ class MainWindow(QWidget):
         p.restore()
         p.setTransform(self._base)
 
-    def paintEvent(self, _e):
-        p = QPainter(self)
+    def _render(self, p):
         p.setRenderHint(QPainter.Antialiasing)
         self.hits, self._sl = [], {}
         self._sc = 0.0                        # боковая панель и кнопки окна не зависят от прокрутки
         p.scale(self.s, self.s)
-        p.translate(NAVX, -TOP)
+        p.translate(NAVX, HEAD - TOP)
         clip = QPainterPath()
         clip.addRoundedRect(MWIN, 8, 8)
         p.save()
@@ -4922,6 +5783,13 @@ class MainWindow(QWidget):
         else:
             self._zoom_pm = None
             self._draw_content(p)
+        p.save()                                                 # над окном меню рисует только снег
+        p.resetTransform()
+        p.setClipping(False)
+        p.setOpacity(1.0)
+        p.setCompositionMode(QPainter.CompositionMode_Clear)
+        p.fillRect(QRectF(0, 0, self.width(), math.floor((MWIN.top() - TOP + HEAD) * self.s) - 1), Qt.black)
+        p.restore()
         if self.page in SCROLL_MAX:                              # тонкая полоса прокрутки справа
             mx = SCROLL_MAX[self.page]
             p.setTransform(self._base)
@@ -4931,7 +5799,7 @@ class MainWindow(QWidget):
 
     # ── Мышь и клавиатура ──
     def _pt(self, e):
-        return QPointF(e.x() / self.s - NAVX, e.y() / self.s + TOP)
+        return QPointF(e.x() / self.s - NAVX, e.y() / self.s + TOP - HEAD)
 
     def _hit(self, pt):
         for rect, hid in reversed(self.hits):
@@ -4949,6 +5817,13 @@ class MainWindow(QWidget):
 
     def mouseMoveEvent(self, e):
         pt = self._pt(e)
+        if self.snow.held and not e.buttons() & Qt.LeftButton:
+            self.snow.release()
+        if self.snow.held:
+            self.snow.drag(pt)                               # мышь шлёт сотни событий в секунду — рисует таймер
+            if not self.snow_timer.isActive() or self.snow_timer.interval() > 16:
+                self.snow_timer.start(16)
+            return
         if self.drag == "grid":
             self._grid_apply(pt, self._paint_val)
         elif self.drag:
@@ -4991,6 +5866,11 @@ class MainWindow(QWidget):
             return
         self.setFocus()
         pt = self._pt(e)
+        if self.cfg["snow"] and not self.capturing:
+            self._snow_field()
+        if self.cfg["snow"] and not self.capturing and self.snow.grab(pt):      # взяли снег в руку
+            QWidget.update(self)
+            return
         hid = self._hit(pt)
         c = self.cfg
         if self.capturing and hid != self.capturing:
@@ -5127,12 +6007,12 @@ class MainWindow(QWidget):
             c.save_look()
         elif act == "set":
             menu = QMenu(self)
-            menu.setStyleSheet(menu_qss())
+            round_menu(menu)
             for name in DP_SETS:
                 act_ = menu.addAction(name)
                 act_.setCheckable(True)
                 act_.setChecked(name == c["dp_set"])
-            chosen = menu.exec_(self.mapToGlobal(QPoint(round((344 + NAVX) * self.s), round((200 - self._sc - TOP) * self.s))))
+            chosen = menu.exec_(self.mapToGlobal(QPoint(round((344 + NAVX) * self.s), round((200 - self._sc - TOP + HEAD) * self.s))))
             if chosen is not None:
                 c.set("dp_set", chosen.text())
         elif act == "look" and idx.isdigit():
@@ -5193,6 +6073,9 @@ class MainWindow(QWidget):
         message_dialog(self, "Crosshair update", f"The update could not be installed:\n{err}\n\nThe installed version keeps working.")
 
     def mouseReleaseEvent(self, e):
+        if self.snow.held and e.button() == Qt.LeftButton:       # бросок
+            self.snow.release()
+            return
         self.drag = None
 
     def mouseDoubleClickEvent(self, e):
@@ -5465,7 +6348,7 @@ def main():
     tray = QSystemTrayIcon(make_tray_icon(), app)
     tray.setToolTip(BRAND)
     menu = QMenu()
-    menu.setStyleSheet(menu_qss())
+    round_menu(menu)
     window.theme_changed.connect(lambda: (menu.setStyleSheet(menu_qss()), tray.setIcon(make_tray_icon())))
     act_toggle = QAction("Show crosshair", menu, checkable=True)
     act_next = QAction("Next profile", menu)
@@ -5507,10 +6390,14 @@ def main():
 
     sync_overlay()
     if splash is not None:
-        splash.finish(lambda: (window.move(splash.pos()), window.open()))                       # окно меню появляется, пока загрузочный экран гаснет
+        splash.finish(lambda: (window.move(splash.pos() - QPoint(round(NAVX * window.s), round(HEAD * window.s))), window.open()))                       # окно меню появляется, пока загрузочный экран гаснет
     elif "--hidden" not in sys.argv:
         window.open()
-    sys.exit(app.exec_())
+    code = app.exec_()
+    if any(w.isRunning() for w in _WORKERS):                 # сетевой запрос ещё идёт: выходим, не разрушая живой поток
+        lock.unlock()
+        os._exit(code)
+    sys.exit(code)
 
 
 # ───────────────────────────── Встроенный логотип (маски PNG, base64) ─────────────────────────────

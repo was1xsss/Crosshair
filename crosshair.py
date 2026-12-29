@@ -50,11 +50,19 @@ from PyQt5.QtWidgets import (QAction, QApplication, QDialog, QHBoxLayout, QLabel
 IS_WIN = sys.platform == "win32"
 ZOOM_LEVELS = (2, 4, 8, 16)
 ZOOM_AUTO = -99999          # «позиция окна ещё не выбрана»
-CONFIG_PATH = Path.home() / "crosshair_config.json"
+CONFIG_PATH = Path.home() / "crosshair_config_test.json"   # ТЕСТ нового меню: настоящие настройки не меняются
+_REAL_CONFIG = Path.home() / "crosshair_config.json"
+if not CONFIG_PATH.exists() and _REAL_CONFIG.exists():
+    try:
+        _d = json.loads(_REAL_CONFIG.read_text(encoding="utf-8"))
+        _d.update(theme="black", autostart=False)
+        CONFIG_PATH.write_text(json.dumps(_d), encoding="utf-8")
+    except (OSError, ValueError, AttributeError):
+        pass
 LOG_PATH = Path.home() / "crosshair_error.log"
 SERVER_NAME = "wQsCrosshairOverlay"
 BRAND = "Crosshair"
-VERSION = "v3.8"                  # единственное место с версией; сравнивается числами (v2.10 > v2.9)
+VERSION = "v3.9"                  # единственное место с версией; сравнивается числами (v2.10 > v2.9)
 
 DEFAULTS = {
     "visible": True,
@@ -1171,7 +1179,7 @@ def quit_now():
 
 
 # ───────────────────────────── Прицелы игроков ─────────────────────────────
-LIBRARY_URL = "https://crosshair-library.ishkulovkirilogpp.workers.dev"                     # адрес сервера библиотеки (https://…workers.dev); пусто — только встроенные прицелы
+LIBRARY_URL = "https://crosshair-library.ishkulovkirilogpp.workers.dev"
 LIBRARY_MESSAGES = {"not_licensed": "Only activated copies can publish. Restart Crosshair while online and try again.",
                     "rate_limited": "You can have up to 3 published crosshairs.",
                     "duplicate": "This crosshair has already been published.",
@@ -1345,7 +1353,7 @@ class AppDialog(QDialog):
             f"QPushButton:hover {{ background: {css(fade(T['text'], 0.10))}; }} "
             f"QPushButton#main {{ background: {c['accent']}; color: {c['on_accent']}; border: 1px solid {c['accent']}; }} "
             f"QPushButton#close {{ border: none; padding: 0px; min-width: 0px; min-height: 0px; font-weight: 400; }} "
-            f"QPushButton#close:hover {{ background: rgb(232,66,88); color: white; }} "
+            f"QPushButton#close:hover {{ background: {css(fade(T['text'], 0.12))}; }} "
             f"QLineEdit {{ background: {c['field']}; border: 1px solid {c['field_border']}; border-radius: {rad}px; "
             f"padding: {round(3 * u)}px {round(5 * u)}px; selection-background-color: {c['accent']}; "
             f"selection-color: {c['on_accent']}; }} "
@@ -4412,7 +4420,13 @@ class SnowOverlay(QWidget):
         menu = QRectF(-NAVX, TOP - HEAD, o.width() / s, o.height() / s)
         things = [(b.x, b.y, b.r + 3) for b in sn.balls
                   if b is sn.held or not menu.contains(QRectF(b.x - b.r, b.y - b.r, 2 * b.r, 2 * b.r))]
-        things += [(q[0], q[1], q[4] + 2) for q in sn.bits if not menu.contains(QPointF(q[0], q[1]))]
+        things += [(q[0], q[1], q[4] + 2) for q in sn.bits
+                   if not menu.contains(QRectF(q[0] - q[4] - 1, q[1] - q[4] - 1, 2 * q[4] + 2, 2 * q[4] + 2))]
+        loose = [(x, base - 22, 26.0) for x, base in sn.men]                      # снеговики с руками и шляпой
+        for w in sn.wrecks:
+            loose.append((w["x"], w["base"] - 18, 34.0))                          # кучка
+            loose += [(q["x"], q["y"], q["r"] + 3) for q in w["parts"] if not q["down"]]
+        things += [(x, y, half) for x, y, half in loose if not menu.contains(QRectF(x - half, y - half, 2 * half, 2 * half))]
         things += [(h["x"], h["y"], 9.0) for h in sn.hats if not menu.contains(QRectF(h["x"] - 7, h["y"] - 7, 14, 14))]
         if not things:
             self.idle += dt
@@ -4498,12 +4512,13 @@ class MainWindow(QWidget):
 
         avail = QApplication.primaryScreen().availableGeometry()
         self.base_s = min(2.0, avail.width() * 0.8 / (DW + NAVX), avail.height() * 0.8 / (VH + HEAD))
-        self.s, self.zoomed = self.base_s, False
+        self.s = self.base_s
         self.setFixedSize(round((DW + NAVX) * self.s), round((VH + HEAD) * self.s))
 
         self.page = 1
         self.hits, self.hover, self.drag, self._sl = [], None, None, {}
         self.capturing, self.hk_err = None, ""
+        self.tray_hint, self._move_from = None, None
         self.anims = {}
         self.timer = QTimer(self)
         self.timer.setTimerType(Qt.PreciseTimer)
@@ -4694,18 +4709,6 @@ class MainWindow(QWidget):
         self.update()
         self.setFocus()
 
-    def toggle_size(self):
-        avail = QApplication.primaryScreen().availableGeometry()
-        target = self.base_s if self.zoomed else max(self.base_s, min(avail.width() * 0.94 / (DW + NAVX), avail.height() * 0.94 / (VH + HEAD)))
-        self.zoomed = not self.zoomed
-        center = self.frameGeometry().center()
-        self.set_scale(target)
-        g = self.frameGeometry()
-        g.moveCenter(center)
-        g.moveLeft(max(avail.left(), min(g.left(), avail.right() - g.width())))
-        g.moveTop(max(avail.top(), min(g.top(), avail.bottom() - g.height())))
-        self.move(g.topLeft())
-
     def _fade_window(self, start, end, on_done=None):
         if self._open_anim is not None:
             self._open_anim.stop()
@@ -4750,6 +4753,9 @@ class MainWindow(QWidget):
             self._closing = False
             self.hide()
             self.setWindowOpacity(1.0)
+            if self.hover:                                   # чтобы кнопка не осталась подсвеченной
+                self.go("hov:" + self.hover, 0.0, 0.0)
+                self.hover = None
         self._fade_window(self.windowOpacity(), 0.0, done)
 
     def closeEvent(self, e):
@@ -4882,6 +4888,15 @@ class MainWindow(QWidget):
         self.txt(p, rect.x(), rect.y(), rect.width(), rect.height(), text, size,
                  mixc(T["text"], T["on_accent"], sel), 63 if sel > 0.5 else 57, Qt.AlignCenter)
 
+    def big_button(self, p, hid, rect, text, size, sel=0.0):
+        """Крупная кнопка: button() высокие кнопки ужимает до 14, эта рисуется во весь rect."""
+        self.reg(hid, rect.x(), rect.y(), rect.width(), rect.height())
+        h = self.hov(hid)
+        fill = mixc(fade(T["text"], 0.05 + 0.08 * h), T["accent"], sel)
+        rr(p, rect, 5, fill, mixc(fade(T["text"], 0.30), T["accent"], sel), 0.9)
+        self.txt(p, rect.x(), rect.y(), rect.width(), rect.height(), text, size,
+                 mixc(T["text"], T["on_accent"], sel), 75 if sel > 0.5 else 63, Qt.AlignCenter)
+
     def small_button(self, p, hid, rect, icon):
         self.reg(hid, rect.x(), rect.y(), rect.width(), rect.height())
         h = self.hov(hid)
@@ -4957,36 +4972,26 @@ class MainWindow(QWidget):
         style_glyph(p, shape, 0, 0, mixc(T["text"], T["on_accent"], k))
         p.restore()
 
-    def crosshair_preview(self, p, cx, cy):
-        """Контуры прицела считаются долго, поэтому картинка пересчитывается только при изменении вида."""
-        c = self.cfg
-        f = self.s * self.devicePixelRatioF()
-        key = (f, self.v("psize", c["size"]), self.v("pthick", c["thickness"]), repr([c[k] for k in CROSS_KEYS]))
+    def crosshair_preview(self, p, box):
+        """Прицел в настоящем размере: рисуется так же, как в Overlay, и без масштаба меню.
+        Контуры считаются долго, поэтому картинка пересчитывается только при изменении вида."""
+        dpr, side = self.devicePixelRatioF(), Overlay.SIZE
+        key = (dpr, repr([self.cfg[k] for k in CROSS_KEYS]))
         if key != getattr(self, "_prev_key", None):
-            pm = QPixmap(int(math.ceil(170 * f)), int(math.ceil(170 * f)))
+            pm = QPixmap(int(math.ceil(side * dpr)), int(math.ceil(side * dpr)))
+            pm.setDevicePixelRatio(dpr)
             pm.fill(Qt.transparent)
             q = QPainter(pm)
-            q.setRenderHint(QPainter.Antialiasing)
-            q.scale(f, f)
-            self._draw_preview(q, 85.0, 85.0)
+            q.setRenderHint(QPainter.Antialiasing, True)
+            paint_crosshair(q, build_path(self.cfg, side / 2, side / 2, dpr), self.cfg, 1.0)
             q.end()
             self._prev_pm, self._prev_key = pm, key
-        p.drawPixmap(QRectF(cx - 85, cy - 85, 170, 170), self._prev_pm, QRectF(self._prev_pm.rect()))
-
-    def _draw_preview(self, p, cx, cy):
-        pc = dict(self.cfg.data)
-        pc["size"] = self.v("psize", pc["size"]) * 1.6
-        pc["thickness"] = max(0.5, self.v("pthick", pc["thickness"]) * 0.65)
-        pc["gap"] = pc["gap"] * 1.6
-        pc["cell_px"] = min(pc["cell_px"] * 0.8, 2.6)
-        if pc["shape"] == "custom":                              # Size масштабирует рисунок, Center gap раздвигает четверти
-            pc["size"], pc["gap"] = self.v("psize", pc["size"]), self.cfg["gap"] * 0.8
-            p.save()
-            p.setClipRect(QRectF(cx - 61, cy - 29, 122, 58), Qt.IntersectClip)
-            paint_crosshair(p, build_path(pc, cx, cy, 1e6), self.cfg, 0.7)
-            p.restore()
-            return
-        paint_crosshair(p, build_path(pc, cx, cy, 1e6), self.cfg, 0.7)
+        p.save()
+        p.setClipRect(box.adjusted(1, 1, -1, -1), Qt.IntersectClip)
+        c = p.worldTransform().map(box.center())
+        p.resetTransform()                                       # масштаб меню на прицел не действует
+        p.drawPixmap(QPointF(round((c.x() - side / 2) * dpr) / dpr, round((c.y() - side / 2) * dpr) / dpr), self._prev_pm)
+        p.restore()
 
     # ── Боковая панель, заголовок, кнопки окна ──
     def nav_center(self, pos):
@@ -5021,9 +5026,8 @@ class MainWindow(QWidget):
             self.reg(hid, rect.x(), rect.y(), rect.width(), rect.height())
             h = self.hov(hid)
             if h > 0.01:
-                rr(p, rect, 3, QColor(232, 66, 88, int(220 * h)) if kind == "close" else fade(T["text"], 0.12 * h))
-            col = QColor("#ffffff") if (kind == "close" and h > 0.5) else T["text"]
-            p.setPen(QPen(col, 0.95, Qt.SolidLine, Qt.RoundCap))
+                rr(p, rect, 3, fade(T["text"], 0.12 * h))
+            p.setPen(QPen(T["text"], 0.95, Qt.SolidLine, Qt.RoundCap))
             p.setBrush(Qt.NoBrush)
             cy = rect.center().y()
             if kind == "min":
@@ -5086,7 +5090,7 @@ class MainWindow(QWidget):
         self.card(p, RIGHT, "Live preview")
         box = QRectF(376, 100, 122, 122)
         rr(p, box, 4, None, fade(T["text"], 0.28), 0.75)
-        self.crosshair_preview(p, box.center().x(), box.center().y())
+        self.crosshair_preview(p, box)
         self.sect(p, 3.5)
         self.card(p, BOTTOM)
         self.button(p, "act:overlay", QRectF(78, 248, 136, 22), "Toggle crosshair", 1.0 if on else 0.0)
@@ -5114,7 +5118,7 @@ class MainWindow(QWidget):
         self.card(p, RIGHT, "Live preview")
         box = QRectF(376, 100, 122, 58)
         rr(p, box, 4, None, fade(T["text"], 0.28), 0.75)
-        self.crosshair_preview(p, box.center().x(), box.center().y())
+        self.crosshair_preview(p, box)
         self.toggle_row_at(p, 376, 172, "Enabled", "tog:overlay", 498)
         self.toggle_row_at(p, 376, 190, "Center dot", "tog:dot", 498)
         self.toggle_row_at(p, 376, 208, "Outline", "tog:outline", 498)
@@ -5181,12 +5185,15 @@ class MainWindow(QWidget):
             self.snow_over.hide()
             return
         moving = bool(sn.held or sn.bits or sn.bursts or sn.splats or any(not b.rest for b in sn.balls))
-        moving = moving or any(w["t"] < 1.5 for w in sn.wrecks) or any(not h["down"] for h in sn.hats)
+        moving = moving or any(w["t"] < 1.5 or any(not q["down"] for q in w["parts"]) for w in sn.wrecks) or any(not h["down"] for h in sn.hats)
         screen = QApplication.primaryScreen()
         fast = 8 if screen.refreshRate() >= 100 else 16      # на мониторах 120–240 Гц ком идёт 125 кадров
         if self.snow_timer.interval() != (fast if moving else 33):
             self.snow_timer.setInterval(fast if moving else 33)
-        if moving or self.isActiveWindow():
+        if not (moving or sn.wrecks or sn.hats or self.isActiveWindow()):
+            if self.snow_over.isVisible():                    # дочистить слой поверх экрана; физика не считается
+                self.snow_over.sync(dt)
+        else:
             self._snow_field()
             sn.step(dt)
             self.snow_over.sync(dt)
@@ -5327,7 +5334,7 @@ class MainWindow(QWidget):
                  int(Qt.AlignLeft) | int(Qt.AlignTop) | int(Qt.TextWordWrap))
         box = QRectF(376, 430, 122, 58)
         rr(p, box, 4, None, fade(T["text"], 0.28), 0.75)
-        self.crosshair_preview(p, box.center().x(), box.center().y())
+        self.crosshair_preview(p, box)
         self.txt(p, 376, 496, 124, 52, "The drawing is saved with the crosshair — store it in Profiles. Color, opacity and outline still apply.",
                  5.9, T["muted"], 50, int(Qt.AlignLeft) | int(Qt.AlignTop) | int(Qt.TextWordWrap))
 
@@ -5502,29 +5509,29 @@ class MainWindow(QWidget):
         for i, m in enumerate(MACRO_MODES):                                       # четыре режима
             hid = f"mac:mode:{m}"
             if i == 0:
-                self.card(p, QRectF(68, 78, 440, 28))
-            self.button(p, hid, QRectF(71 + 109.5 * i, 81, 105.5, 22), MACRO_NAMES[m], self.v(hid), 6.8)
+                self.card(p, QRectF(68, 78, 440, 32))
+            self.big_button(p, hid, QRectF(72 + 108.75 * i, 82, 105.75, 24), MACRO_NAMES[m], 7.6, self.v(hid))
         self.sect(p, 2.0)
-        act = QRectF(68, 110, 218, 46)                                            # активный режим
+        act = QRectF(68, 113, 218, 43)                                            # активный режим
         self.card(p, act)
-        self.txt(p, 78, 115, 200, 10, "Active mode", 5.8, T["muted"], 50)
-        self.txt(p, 78, 124, 200, 14, MACRO_NAMES[c["macro_mode"]], 9.6, T["text"], 75)
-        self.txt(p, 78, 140, 200, 12, MACRO_HINTS[c["macro_mode"]], 5.5, T["muted"], 50)
-        key = QRectF(290, 110, 104, 46)                                           # клавиша включения
+        self.txt(p, 78, 116, 200, 10, "Active mode", 5.8, T["muted"], 50)
+        self.txt(p, 78, 125.5, 200, 14, MACRO_NAMES[c["macro_mode"]], 9.6, T["text"], 75)
+        self.txt(p, 78, 144, 200, 12, MACRO_HINTS[c["macro_mode"]], 5.5, T["muted"], 50)
+        key = QRectF(290, 113, 104, 43)                                           # клавиша включения
         self.card(p, key)
-        self.txt(p, 300, 115, 90, 10, "Toggle key", 5.8, T["muted"], 50)
-        self.hotkey_pill(p, "macro_toggle", 294, 130, c["macro_toggle"])
-        st = QRectF(398, 110, 110, 46)                                            # статус (клик — вкл/выкл)
+        self.txt(p, 300, 116, 90, 10, "Toggle key", 5.8, T["muted"], 50)
+        self.hotkey_pill(p, "macro_toggle", 294, 134, c["macro_toggle"])
+        st = QRectF(398, 113, 110, 43)                                            # статус (клик — вкл/выкл)
         self.reg("mac:toggle", st.x(), st.y(), st.width(), st.height())
         rr(p, st, 3.5, mixc(T["card"], T["text"], 0.05 * self.hov("mac:toggle")), T["card_border"])
         text, col = {"ready": ("Ready", QColor("#3ddc84")), "running": ("Running", QColor("#3ddc84")),
                      "off": ("Off", T["muted"]), "unsupported": ("Windows only", T["danger"])}[state]
-        self.txt(p, 408, 115, 94, 10, "Status", 5.8, T["muted"], 50)
+        self.txt(p, 408, 116, 94, 10, "Status", 5.8, T["muted"], 50)
         p.setPen(Qt.NoPen)
         p.setBrush(col)
-        p.drawEllipse(QPointF(411.5, 133), 3.0, 3.0)
-        self.txt(p, 418, 127, 86, 12, text, 8.6, T["text"], 75)
-        self.txt(p, 408, 141, 96, 10, "click to switch", 5.4, T["muted"], 50)
+        p.drawEllipse(QPointF(411.5, 136.5), 3.0, 3.0)
+        self.txt(p, 418, 130.5, 86, 12, text, 8.6, T["text"], 75)
+        self.txt(p, 408, 145, 96, 10, "click to switch", 5.4, T["muted"], 50)
         self.sect(p, 3.0)
         self.card(p, QRectF(68, 162, 440, 118), "Quick settings",
                   None if self.hk_err else "set to your Fortnite edit key · Auto Confirm Edits: Edit")
@@ -5536,7 +5543,7 @@ class MainWindow(QWidget):
         self.toggle_row_at(p, 78, 212, "Hold repeat", "tog:mrep", 166)
         rr(p, QRectF(268, 183, 0.7, 37), 0.35, T["card_border"])                  # между колонками
         self.toggle_row_at(p, 290, 191, "Notification", "tog:toast", 378)         # всплывашка при вкл / выкл макроса
-        self.button(p, "toast:move", QRectF(404, 182, 94, 18), "Move / test", 0.0, 5.8)
+        self.big_button(p, "toast:move", QRectF(404, 180, 94, 22), "Move / test", 7.0)
         self.label(p, 290, 212, "Size", 6.6)
         self.slider(p, "tsz", 352, 462, 212, c["toast_scale"], *RANGES["toast_scale"],
                     lambda v: (c.set("toast_scale", v), self.toast and self.toast.preview()), f"{c['toast_scale']}%", mark=100)
@@ -5817,6 +5824,15 @@ class MainWindow(QWidget):
 
     def mouseMoveEvent(self, e):
         pt = self._pt(e)
+        if self._move_from is not None:
+            if not e.buttons() & Qt.LeftButton:
+                self._move_from = None
+            elif (e.globalPos() - self._move_from).manhattanLength() >= QApplication.startDragDistance():
+                self._move_from = None
+                handle = self.windowHandle()
+                if handle is not None and hasattr(handle, "startSystemMove"):
+                    handle.startSystemMove()
+                return
         if self.snow.held and not e.buttons() & Qt.LeftButton:
             self.snow.release()
         if self.snow.held:
@@ -5876,15 +5892,17 @@ class MainWindow(QWidget):
         if self.capturing and hid != self.capturing:
             self._end_capture()
         if hid is None:
-            handle = self.windowHandle()
-            if pt.y() < 34 and handle is not None and hasattr(handle, "startSystemMove"):
-                handle.startSystemMove()
+            if pt.y() < 34:
+                self._move_from = e.globalPos()
             return
         kind, _, arg = hid.partition(":")
         if hid == "win:min":
             self.showMinimized()
         elif hid == "win:close":
-            QApplication.quit()                                  # полный выход, как «Quit» в трее
+            self.dismiss()                                       # в трей; полный выход — «Quit» у значка
+            if self.tray_hint:
+                self.tray_hint()
+                self.tray_hint = None
         elif kind == "nav":
             self.set_page(int(arg))
         elif kind == "dp":
@@ -6073,6 +6091,7 @@ class MainWindow(QWidget):
         message_dialog(self, "Crosshair update", f"The update could not be installed:\n{err}\n\nThe installed version keeps working.")
 
     def mouseReleaseEvent(self, e):
+        self._move_from = None
         if self.snow.held and e.button() == Qt.LeftButton:       # бросок
             self.snow.release()
             return
@@ -6087,8 +6106,6 @@ class MainWindow(QWidget):
                 name = input_dialog(self, "Rename profile", "Profile name:", profs[i]["name"])
                 if name is not None:
                     self.cfg.rename_profile(i, name)
-        elif hid is None and pt.y() < 34:
-            self.toggle_size()                                  # двойной клик по заголовку — увеличить/вернуть
         else:
             super().mouseDoubleClickEvent(e)
 
@@ -6204,6 +6221,18 @@ def notify_running_instance():
 
 _FAULT_LOG = None
 _LOCK = None
+
+
+def app_focused(window):
+    """Пользователь сейчас в программе: активно меню или его всплывающее окно (тогда прицел не нужен)."""
+    if not window.isVisible() or window.isMinimized() or window._closing:
+        return False
+    w = QApplication.activeWindow()
+    while w is not None:
+        if w is window:
+            return True
+        w = w.parentWidget()
+    return False
 
 
 def main():
@@ -6363,8 +6392,9 @@ def main():
 
     def sync_overlay():
         visible = cfg["visible"]
-        if overlay.isVisible() != visible:
-            overlay.setVisible(visible)
+        shown = visible and not app_focused(window)
+        if overlay.isVisible() != shown:
+            overlay.setVisible(shown)
         act_toggle.blockSignals(True)
         act_toggle.setChecked(visible)
         act_toggle.blockSignals(False)
@@ -6376,11 +6406,17 @@ def main():
             window.open()
 
     cfg.changed.connect(sync_overlay)
+    app.focusWindowChanged.connect(lambda *_: QTimer.singleShot(0, sync_overlay))
+    focus_timer = QTimer(app)                                # подстраховка: сворачивание и уход в трей
+    focus_timer.timeout.connect(sync_overlay)
+    focus_timer.start(200)
     act_toggle.triggered.connect(lambda v: cfg.set("visible", v))
     act_next.triggered.connect(lambda: cfg.next_profile())
     act_zoom.triggered.connect(lambda: zoom.toggle())
     act_settings.triggered.connect(window.open)
     act_quit.triggered.connect(app.quit)
+    window.tray_hint = lambda: tray.showMessage(BRAND, "Still running in the tray. Right-click the icon → Quit to exit.",
+                                                QSystemTrayIcon.Information, 4000)
     tray.activated.connect(on_tray)
     tray.show()
     if pending is not None and "--hidden" in sys.argv:       # тихий запуск: только уведомление, без окон
